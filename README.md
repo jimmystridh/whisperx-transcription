@@ -58,6 +58,56 @@ uv run python watcher.py
 
 That's it! Drop audio files in `incoming/` and watch the magic happen! ✨
 
+## Implementations
+
+This repository contains two processing paths that share `incoming/`, `transcripts/`, `recording_archive/`, and `~/.whisperx/history.json`:
+
+| Path | Engine | Best for |
+|------|--------|----------|
+| Python CLI/watcher | WhisperX, PyTorch, Pyannote | CUDA systems, scripting, and the established production workflow |
+| Native `WhisperBar` app | Argmax WhisperKit + SpeakerKit, Core ML | Apple Silicon Macs, local menu-bar operation, and no Python daemon |
+
+Do not run the Python watcher and the native app at the same time. Both consume the same incoming queue.
+
+### Native macOS app
+
+The native app requires macOS 14 or later and Swift 6/Xcode 16 or later. Its Argmax dependency is locked to version 1.0.0 in `WhisperBar/Package.resolved`.
+
+```bash
+cd WhisperBar
+swift test
+swift run WhisperBar
+# Or create an ad-hoc signed app bundle:
+./Scripts/package_app.sh
+```
+
+The first transcription downloads the selected WhisperKit model and SpeakerKit's Pyannote v4 Core ML models. Processing then remains on-device. By default, the app:
+
+- auto-detects the language, with Swedish and English overrides in Settings;
+- creates TXT, JSON, SRT, VTT, and TSV output;
+- performs word-level speaker attribution, unless diarization is disabled or the filename contains `-nospeakers`;
+- waits for incoming files to stop changing before enqueueing them;
+- archives originals without overwriting existing recordings;
+- supports cancelling the active transcription from the menu;
+- stores model, language, diarization, compute, and output preferences between launches.
+
+Set `WHISPERX_HOME=/path/to/project` before launching to use a project directory other than `~/Documents/whisperx-transcription`.
+
+WhisperKit supplies word timestamps directly; unlike the Python WhisperX path, the native path does not run a separate language-specific Wav2Vec alignment pass. Both paths produce the same five file formats and core segment fields, but their JSON metadata is not byte-for-byte identical. Timestamp and diarization results should be benchmarked on representative Swedish and English recordings before replacing the Python path entirely.
+
+### Native language validation
+
+The opt-in end-to-end test synthesizes deterministic English and Swedish M4A recordings with macOS system voices, enters through the native file watcher, and runs the production WhisperKit and SpeakerKit pipeline. It requires automatic language detection, at least 90% language confidence, at most 10% word error rate, word timestamps, one-speaker attribution, all five outputs, archiving, and successful history records.
+
+```bash
+cd WhisperBar
+WHISPERBAR_RUN_INTEGRATION_TESTS=1 \
+WHISPERBAR_VALIDATION_ROOT=/tmp/whisperbar-native-validation \
+swift test --filter NativeLanguageIntegrationTests/testEnglishAndSwedishEndToEnd
+```
+
+The first run downloads and specializes the configured Core ML models. Subsequent runs use Apple's compiled-model cache. The validation performed on 2026-07-16 with `openai_whisper-large-v3-v20240930_turbo_632MB` produced 0.000 English WER and 0.053 Swedish WER. The Swedish difference was the valid orthographic form `Idag` instead of the prompted `I dag`.
+
 ## 📁 Project Structure
 
 ```
@@ -67,6 +117,7 @@ whisperx-transcription/
 ├── 📂 recording_archive/  # Processed files stored here
 ├── 🐍 transcribe.py       # Core transcription engine
 ├── 👀 watcher.py          # File monitoring daemon
+├── 🖥️  WhisperBar/         # Native Argmax/Core ML menu-bar app
 ├── ⚙️  .env               # Your configuration
 ├── 📦 pyproject.toml      # Project dependencies
 └── 📖 README.md          # This guide

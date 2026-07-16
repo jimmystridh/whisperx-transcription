@@ -9,56 +9,84 @@ final class NativeTranscriptionStore: ObservableObject {
     @Published var currentStage: String?
     @Published var currentDetail: String?
     @Published var queue: [String] = []
-    @Published var isReady: Bool = false
+    @Published var isReady = false
+    @Published var isStopping = false
+    @Published var historyRevision = 0
+    @Published var warning: String?
 
     let pipeline: TranscriptionPipeline
     private(set) var fileWatcher: NativeFileWatcher!
     let modelManager: ModelManager
 
-    private var pipelineCancellable: AnyCancellable?
-    private var progressCancellable: AnyCancellable?
+    private var cancellables = Set<AnyCancellable>()
 
-    init() {
-        let modelManager = ModelManager()
+    init(paths: AppPaths = .live) {
+        let modelManager = ModelManager(paths: paths)
         self.modelManager = modelManager
-        self.pipeline = TranscriptionPipeline(modelManager: modelManager)
+        self.pipeline = TranscriptionPipeline(modelManager: modelManager, paths: paths)
 
-        let incomingDir = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Documents/whisperx-transcription/incoming")
-
-        self.fileWatcher = NativeFileWatcher(directory: incomingDir) { [weak self] url in
-            Task { @MainActor in
-                self?.pipeline.enqueue(url)
+        self.fileWatcher = NativeFileWatcher(directory: paths.incoming) { [weak self] url in
+            self?.pipeline.enqueue(url)
+        }
+        self.pipeline.onFileFinished = { [weak self] url, success in
+            if success {
+                self?.fileWatcher.markAsProcessed(url)
+            } else {
+                self?.fileWatcher.markAsFailed(url)
             }
+        }
+        self.pipeline.onHistoryChanged = { [weak self] in
+            self?.historyRevision += 1
         }
 
         self.setupObservers()
     }
 
     private func setupObservers() {
-        self.pipelineCancellable = self.pipeline.$isProcessing
-            .combineLatest(self.pipeline.$currentFile)
-            .sink { [weak self] isProcessing, currentFile in
-                guard let self = self else { return }
-                if isProcessing, let file = currentFile {
-                    self.status = .transcribing(filename: file.lastPathComponent, stage: self.currentStage ?? "loading")
-                    self.currentFilename = file.lastPathComponent
-                } else {
-                    self.status = .idle
-                    self.currentFilename = nil
-                    self.progress = 0
-                }
+        Publishers.CombineLatest3(
+            self.pipeline.$isProcessing,
+            self.pipeline.$currentFile,
+            self.pipeline.$error
+        )
+        .sink { [weak self] isProcessing, currentFile, error in
+            guard let self else { return }
+            if isProcessing, let currentFile {
+                self.status = .transcribing(
+                    filename: currentFile.lastPathComponent,
+                    stage: self.currentStage ?? "loading"
+                )
+                self.currentFilename = currentFile.lastPathComponent
+            } else if let error {
+                self.status = .error(error)
+                self.currentFilename = nil
+            } else {
+                self.status = .idle
+                self.currentFilename = nil
+                self.progress = 0
+                self.currentStage = nil
+                self.currentDetail = nil
             }
+        }
+        .store(in: &self.cancellables)
 
-        self.progressCancellable = self.pipeline.$progress
+        self.pipeline.$progress
             .sink { [weak self] progress in
-                guard let self = self, let progress = progress else { return }
+                guard let self, let progress else { return }
                 self.progress = progress.percent
                 self.currentStage = progress.stage
                 self.currentDetail = progress.detail
-                self.status = .transcribing(filename: progress.filename, stage: progress.stage)
-                self.queue = self.pipeline.processingQueue.map(\.lastPathComponent)
+                self.status = progress.stage == "error"
+                    ? .error(progress.detail)
+                    : .transcribing(filename: progress.filename, stage: progress.stage)
             }
+            .store(in: &self.cancellables)
+
+        self.pipeline.$processingQueue
+            .map { $0.map(\.lastPathComponent) }
+            .assign(to: &self.$queue)
+
+        self.pipeline.$warning
+            .assign(to: &self.$warning)
     }
 
     func start() async {
@@ -70,12 +98,19 @@ final class NativeTranscriptionStore: ObservableObject {
         }
     }
 
-    func stop() {
+    func stop() async {
+        guard !self.isStopping else { return }
+        self.isStopping = true
         self.fileWatcher.stopWatching()
+        self.pipeline.cancelAll()
         self.isReady = false
+        await self.pipeline.releaseModelsAfterCurrentJobStops()
+        self.isStopping = false
     }
 
-    func requestStatus() async {
-        // Native implementation - status is always up to date via publishers
+    func cancelCurrent() {
+        self.pipeline.cancelCurrent()
     }
+
+    func requestStatus() async {}
 }

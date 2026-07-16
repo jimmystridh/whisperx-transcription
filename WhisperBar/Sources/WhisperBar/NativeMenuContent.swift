@@ -29,7 +29,8 @@ struct NativeMenuContent: View {
                 stage: self.store.currentStage,
                 detail: self.store.currentDetail,
                 queue: self.store.queue,
-                isReady: self.store.isReady
+                isReady: self.store.isReady,
+                warning: self.store.warning
             )
 
             Divider()
@@ -131,6 +132,49 @@ struct NativeMenuContent: View {
                     set: { self.store.pipeline.settings.enableDiarization = $0 }
                 ))
 
+                Menu("Language") {
+                    ForEach(TranscriptionLanguage.allCases, id: \.self) { language in
+                        Button {
+                            self.store.pipeline.settings.language = language
+                        } label: {
+                            HStack {
+                                Text(language.displayName)
+                                if self.store.pipeline.settings.language == language {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if self.store.pipeline.settings.enableDiarization {
+                    Menu("Speaker Count") {
+                        Button {
+                            self.store.pipeline.settings.numberOfSpeakers = nil
+                        } label: {
+                            HStack {
+                                Text("Automatic")
+                                if self.store.pipeline.settings.numberOfSpeakers == nil {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+
+                        ForEach(1 ... 8, id: \.self) { count in
+                            Button {
+                                self.store.pipeline.settings.numberOfSpeakers = count
+                            } label: {
+                                HStack {
+                                    Text("\(count)")
+                                    if self.store.pipeline.settings.numberOfSpeakers == count {
+                                        Image(systemName: "checkmark")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 Menu("Output Formats") {
                     ForEach(OutputFormat.allCases, id: \.self) { format in
                         Toggle(format.displayName, isOn: Binding(
@@ -195,6 +239,9 @@ struct NativeMenuContent: View {
         .padding(.vertical, 8)
         .frame(minWidth: 300, alignment: .leading)
         .foregroundStyle(.primary)
+        .onChange(of: self.store.historyRevision) {
+            Task { await self.historyStore.refresh() }
+        }
     }
 
     private func openLatestTranscript() {
@@ -214,6 +261,7 @@ struct NativeStatusSection: View {
     let detail: String?
     let queue: [String]
     var isReady: Bool = true
+    let warning: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -234,6 +282,13 @@ struct NativeStatusSection: View {
             if !self.queue.isEmpty {
                 Divider()
                 NativeQueueSection(queue: self.queue)
+            }
+
+            if let warning, !warning.isEmpty {
+                Label(warning, systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .lineLimit(3)
             }
         }
     }
@@ -308,6 +363,7 @@ struct NativeStatusSection: View {
         case "post_processing": "Processing results..."
         case "diarization": "Identifying speakers..."
         case "saving": "Saving output..."
+        case "cancelled": "Cancelled"
         default: stage.capitalized
         }
     }
@@ -330,12 +386,29 @@ struct EngineStatusSection: View {
 
             if self.store.isReady {
                 HStack(spacing: 12) {
+                    if self.store.pipeline.isProcessing {
+                        Button {
+                            self.store.cancelCurrent()
+                        } label: {
+                            Label("Cancel Current", systemImage: "xmark.circle")
+                        }
+                        .buttonStyle(.plain)
+                    }
+
                     Button {
-                        self.store.stop()
+                        Task { await self.store.stop() }
                     } label: {
                         Label("Stop", systemImage: "stop.fill")
                     }
                     .buttonStyle(.plain)
+                }
+            } else if self.store.isStopping {
+                HStack {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Stopping engine…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
             } else {
                 Button {

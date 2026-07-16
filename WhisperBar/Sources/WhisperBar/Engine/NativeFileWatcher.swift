@@ -1,168 +1,203 @@
+import Darwin
 import Foundation
 
 @MainActor
 final class NativeFileWatcher: ObservableObject {
-    @Published var isWatching: Bool = false
+    @Published var isWatching = false
     @Published var lastError: String?
+
+    private struct FileSnapshot {
+        let size: Int64
+        let modificationDate: Date
+        let unchangedSince: Date
+    }
 
     private var source: DispatchSourceFileSystemObject?
     private var directoryFileDescriptor: Int32 = -1
-    private var pendingFiles: Set<String> = []
+    private var pendingPaths = Set<String>()
+    private var snapshots: [String: FileSnapshot] = [:]
+    private var failedSnapshots: [String: FileSnapshot] = [:]
     private var debounceTask: Task<Void, Never>?
+    private var scanTask: Task<Void, Never>?
 
     private let watchDirectory: URL
     private let debounceInterval: TimeInterval
+    private let stableInterval: TimeInterval
     private let onNewFile: (URL) -> Void
 
-    private static let supportedExtensions = Set(["m4a", "mp4", "mov", "wav", "mp3", "flac", "ogg", "webm", "aac"])
+    private static let supportedExtensions = Set([
+        "aac", "flac", "m4a", "mov", "mp3", "mp4", "ogg", "wav", "webm",
+    ])
 
     init(
         directory: URL,
-        debounceInterval: TimeInterval = 1.0,
+        debounceInterval: TimeInterval = 0.5,
+        stableInterval: TimeInterval = 2,
         onNewFile: @escaping (URL) -> Void
     ) {
         self.watchDirectory = directory
         self.debounceInterval = debounceInterval
+        self.stableInterval = stableInterval
         self.onNewFile = onNewFile
     }
 
     func startWatching() throws {
         guard !self.isWatching else { return }
 
-        print("[FileWatcher] Starting to watch: \(self.watchDirectory.path)")
         try FileManager.default.createDirectory(at: self.watchDirectory, withIntermediateDirectories: true)
-
-        self.directoryFileDescriptor = open(self.watchDirectory.path, O_EVTONLY)
-        guard self.directoryFileDescriptor >= 0 else {
+        let fileDescriptor = open(self.watchDirectory.path, O_EVTONLY)
+        guard fileDescriptor >= 0 else {
             throw FileWatcherError.cannotOpenDirectory
         }
 
         let source = DispatchSource.makeFileSystemObjectSource(
-            fileDescriptor: self.directoryFileDescriptor,
-            eventMask: [.write, .rename],
+            fileDescriptor: fileDescriptor,
+            eventMask: [.write, .rename, .delete],
             queue: .main
         )
-
         source.setEventHandler { [weak self] in
-            Task { @MainActor [weak self] in
-                self?.handleDirectoryChange()
-            }
+            self?.scheduleScan()
         }
-
-        source.setCancelHandler { [weak self] in
-            if let fd = self?.directoryFileDescriptor, fd >= 0 {
-                close(fd)
-            }
+        source.setCancelHandler {
+            close(fileDescriptor)
         }
-
         source.resume()
+
+        self.directoryFileDescriptor = fileDescriptor
         self.source = source
         self.isWatching = true
-
-        self.scanExistingFiles()
+        self.lastError = nil
+        self.scanDirectory()
+        self.startPeriodicScan()
     }
 
     func stopWatching() {
+        self.debounceTask?.cancel()
+        self.scanTask?.cancel()
+        self.debounceTask = nil
+        self.scanTask = nil
         self.source?.cancel()
         self.source = nil
+        self.directoryFileDescriptor = -1
         self.isWatching = false
-        self.debounceTask?.cancel()
-        self.debounceTask = nil
-    }
-
-    private func handleDirectoryChange() {
-        self.debounceTask?.cancel()
-        self.debounceTask = Task { @MainActor in
-            try? await Task.sleep(for: .seconds(self.debounceInterval))
-            guard !Task.isCancelled else { return }
-            self.scanForNewFiles()
-        }
-    }
-
-    private func scanExistingFiles() {
-        do {
-            let contents = try FileManager.default.contentsOfDirectory(
-                at: self.watchDirectory,
-                includingPropertiesForKeys: [.isRegularFileKey, .creationDateKey],
-                options: [.skipsHiddenFiles]
-            )
-
-            let audioFiles = contents.filter { Self.isAudioFile($0) }
-
-            print("[FileWatcher] Found \(audioFiles.count) audio files on startup")
-            for file in audioFiles {
-                if !self.pendingFiles.contains(file.lastPathComponent) {
-                    print("[FileWatcher] Enqueuing: \(file.lastPathComponent)")
-                    self.pendingFiles.insert(file.lastPathComponent)
-                    self.onNewFile(file)
-                }
-            }
-        } catch {
-            self.lastError = "Failed to scan directory: \(error.localizedDescription)"
-            print("[FileWatcher] Error: \(error.localizedDescription)")
-        }
-    }
-
-    private func scanForNewFiles() {
-        do {
-            let contents = try FileManager.default.contentsOfDirectory(
-                at: self.watchDirectory,
-                includingPropertiesForKeys: [.isRegularFileKey],
-                options: [.skipsHiddenFiles]
-            )
-
-            let audioFiles = contents.filter { Self.isAudioFile($0) }
-
-            for file in audioFiles {
-                let filename = file.lastPathComponent
-                if !self.pendingFiles.contains(filename) {
-                    if self.isFileComplete(file) {
-                        self.pendingFiles.insert(filename)
-                        self.onNewFile(file)
-                    }
-                }
-            }
-        } catch {
-            self.lastError = "Failed to scan for new files: \(error.localizedDescription)"
-        }
-    }
-
-    private func isFileComplete(_ url: URL) -> Bool {
-        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
-              let size = attributes[.size] as? Int64
-        else {
-            return false
-        }
-
-        if size == 0 {
-            return false
-        }
-
-        if let modDate = attributes[.modificationDate] as? Date {
-            let elapsed = Date().timeIntervalSince(modDate)
-            if elapsed < 1.0 {
-                return false
-            }
-        }
-
-        return true
     }
 
     func markAsProcessed(_ url: URL) {
-        self.pendingFiles.remove(url.lastPathComponent)
+        let path = url.standardizedFileURL.path
+        self.pendingPaths.remove(path)
+        self.snapshots.removeValue(forKey: path)
+        self.failedSnapshots.removeValue(forKey: path)
+    }
+
+    func markAsFailed(_ url: URL) {
+        let path = url.standardizedFileURL.path
+        self.pendingPaths.remove(path)
+        self.snapshots.removeValue(forKey: path)
+
+        guard let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]),
+              let size = values.fileSize,
+              let modificationDate = values.contentModificationDate
+        else {
+            return
+        }
+        self.failedSnapshots[path] = FileSnapshot(
+            size: Int64(size),
+            modificationDate: modificationDate,
+            unchangedSince: Date()
+        )
     }
 
     func fileCount() -> Int {
+        (try? FileManager.default.contentsOfDirectory(
+            at: self.watchDirectory,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ).filter(Self.isAudioFile).count) ?? 0
+    }
+
+    private func scheduleScan() {
+        self.debounceTask?.cancel()
+        self.debounceTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            try? await Task.sleep(for: .seconds(self.debounceInterval))
+            guard !Task.isCancelled else { return }
+            self.scanDirectory()
+        }
+    }
+
+    private func startPeriodicScan() {
+        self.scanTask?.cancel()
+        self.scanTask = Task { @MainActor [weak self] in
+            while let self, !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                guard !Task.isCancelled else { return }
+                self.scanDirectory()
+            }
+        }
+    }
+
+    private func scanDirectory() {
         do {
             let contents = try FileManager.default.contentsOfDirectory(
                 at: self.watchDirectory,
-                includingPropertiesForKeys: nil,
+                includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey],
                 options: [.skipsHiddenFiles]
             )
-            return contents.filter { Self.isAudioFile($0) }.count
+            let audioFiles = contents.filter(Self.isAudioFile)
+            let existingPaths = Set(audioFiles.map { $0.standardizedFileURL.path })
+            self.snapshots = self.snapshots.filter { existingPaths.contains($0.key) }
+            self.failedSnapshots = self.failedSnapshots.filter { existingPaths.contains($0.key) }
+
+            for file in audioFiles {
+                self.evaluate(file)
+            }
+            self.lastError = nil
         } catch {
-            return 0
+            self.lastError = "Failed to scan incoming folder: \(error.localizedDescription)"
         }
+    }
+
+    private func evaluate(_ url: URL) {
+        let path = url.standardizedFileURL.path
+        guard !self.pendingPaths.contains(path),
+              let values = try? url.resourceValues(forKeys: [
+                  .isRegularFileKey,
+                  .fileSizeKey,
+                  .contentModificationDateKey,
+              ]),
+              values.isRegularFile == true,
+              let size = values.fileSize,
+              size > 0,
+              let modificationDate = values.contentModificationDate
+        else {
+            return
+        }
+
+        if let failed = self.failedSnapshots[path] {
+            if failed.size == Int64(size), failed.modificationDate == modificationDate {
+                return
+            }
+            self.failedSnapshots.removeValue(forKey: path)
+        }
+
+        let now = Date()
+        if let previous = self.snapshots[path],
+           previous.size == Int64(size),
+           previous.modificationDate == modificationDate
+        {
+            if now.timeIntervalSince(previous.unchangedSince) >= self.stableInterval {
+                self.pendingPaths.insert(path)
+                self.snapshots.removeValue(forKey: path)
+                self.onNewFile(url)
+            }
+            return
+        }
+
+        self.snapshots[path] = FileSnapshot(
+            size: Int64(size),
+            modificationDate: modificationDate,
+            unchangedSince: now
+        )
     }
 
     private static func isAudioFile(_ url: URL) -> Bool {
@@ -171,22 +206,18 @@ final class NativeFileWatcher: ObservableObject {
 
     deinit {
         self.source?.cancel()
-        if self.directoryFileDescriptor >= 0 {
-            close(self.directoryFileDescriptor)
-        }
+        self.debounceTask?.cancel()
+        self.scanTask?.cancel()
     }
 }
 
 enum FileWatcherError: LocalizedError {
     case cannotOpenDirectory
-    case watchFailed(String)
 
     var errorDescription: String? {
         switch self {
         case .cannotOpenDirectory:
-            "Cannot open directory for watching."
-        case let .watchFailed(reason):
-            "File watching failed: \(reason)"
+            "Cannot open the incoming directory for watching."
         }
     }
 }

@@ -4,7 +4,7 @@ import SwiftUI
 struct IconView: View {
     let status: TranscriptionStatus
     let progress: Double
-    let stage: String?
+    let showProgress: Bool
 
     private var stableKey: String {
         switch self.status {
@@ -16,24 +16,32 @@ struct IconView: View {
     }
 
     var body: some View {
-        Group {
-            switch self.status {
-            case .idle:
-                Image(systemName: "waveform")
-                    .symbolRenderingMode(.hierarchical)
+        HStack(spacing: 3) {
+            Group {
+                switch self.status {
+                case .idle:
+                    Image(systemName: "waveform")
+                        .symbolRenderingMode(.hierarchical)
 
-            case let .transcribing(_, currentStage):
-                self.iconForStage(currentStage)
+                case let .transcribing(_, currentStage):
+                    self.iconForStage(currentStage)
 
-            case .error:
-                Image(systemName: "waveform.badge.exclamationmark")
-                    .symbolRenderingMode(.hierarchical)
-                    .foregroundStyle(.red)
+                case .error:
+                    Image(systemName: "waveform.badge.exclamationmark")
+                        .symbolRenderingMode(.hierarchical)
+                        .foregroundStyle(.red)
 
-            case .disconnected:
-                Image(systemName: "waveform.slash")
-                    .symbolRenderingMode(.hierarchical)
-                    .foregroundStyle(.secondary)
+                case .disconnected:
+                    Image(systemName: "waveform.slash")
+                        .symbolRenderingMode(.hierarchical)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            if case .transcribing = self.status, self.showProgress {
+                Text("\(Int(self.progress))%")
+                    .font(.caption2)
+                    .monospacedDigit()
             }
         }
         .imageScale(.medium)
@@ -42,7 +50,6 @@ struct IconView: View {
 
     @ViewBuilder
     private func iconForStage(_ stage: String) -> some View {
-        // Keep all icons waveform-based for consistency
         switch stage {
         case "loading":
             Image(systemName: "waveform.path.ecg")
@@ -79,7 +86,6 @@ struct IconView: View {
     }
 }
 
-// Custom icon renderer for more detailed progress display (optional)
 enum IconRenderer {
     static func makeIcon(
         status: TranscriptionStatus,
@@ -93,7 +99,6 @@ enum IconRenderer {
         let trackColor = NSColor.labelColor.withAlphaComponent(stale ? 0.35 : 0.5)
         let fillColor = NSColor.labelColor.withAlphaComponent(stale ? 0.55 : 1.0)
 
-        // Draw waveform bars
         let barCount = 5
         let barWidth: CGFloat = 2
         let spacing: CGFloat = 1.5
@@ -117,7 +122,6 @@ enum IconRenderer {
                 barPath.fill()
 
             case .transcribing:
-                // Fill based on progress
                 let progressFill = progress / 100.0
                 trackColor.setFill()
                 barPath.fill()

@@ -15,8 +15,9 @@ final class NotificationManager: NSObject, @unchecked Sendable {
 
     override private init() {
         super.init()
-        // Only initialize if running in a proper bundle
-        if Bundle.main.bundleIdentifier != nil {
+        if Bundle.main.bundleURL.pathExtension == "app",
+           Bundle.main.bundleIdentifier != nil
+        {
             self.center = UNUserNotificationCenter.current()
             self.center?.delegate = self
             self.setupCategories()

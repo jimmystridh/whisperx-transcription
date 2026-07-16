@@ -1,4 +1,53 @@
+import AVFoundation
 import Foundation
+
+@MainActor
+final class ModelReleaseScheduler {
+    private let delay: Duration
+    private let release: @MainActor @Sendable () async -> Void
+    private var task: Task<Void, Never>?
+
+    init(
+        delay: Duration,
+        release: @escaping @MainActor @Sendable () async -> Void
+    ) {
+        self.delay = delay
+        self.release = release
+    }
+
+    func schedule() {
+        self.cancel()
+        let delay = self.delay
+        let release = self.release
+
+        self.task = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(for: delay)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+
+            await release()
+            guard !Task.isCancelled else { return }
+            self?.task = nil
+        }
+    }
+
+    func cancel() {
+        self.task?.cancel()
+        self.task = nil
+    }
+
+    func releaseNow() async {
+        self.cancel()
+        await self.release()
+    }
+
+    deinit {
+        self.task?.cancel()
+    }
+}
 
 struct PipelineProgress: Sendable {
     let stage: String
@@ -7,279 +56,478 @@ struct PipelineProgress: Sendable {
     let filename: String
 }
 
-struct PipelineSettings: Sendable {
-    var enableDiarization: Bool = true
-    var outputFormats: Set<OutputFormat> = [.txt]
-    var minSpeakers: Int? = nil
-    var maxSpeakers: Int? = nil
-    var computeDevice: ComputeDevice = .automatic
-    var modelName: String = WhisperModel.largeV3Turbo.rawValue
+struct PipelineSettings: Codable, Sendable {
+    var enableDiarization = true
+    var outputFormats = Set(OutputFormat.allCases)
+    var numberOfSpeakers: Int?
+    var computeDevice = ComputeDevice.automatic
+    var modelName = WhisperModel.largeV3Turbo.rawValue
+    var language = TranscriptionLanguage.automatic
 }
 
 @MainActor
 final class TranscriptionPipeline: ObservableObject {
-    @Published var isProcessing: Bool = false
+    static let modelIdleTimeout = Duration.seconds(30)
+
+    @Published var isProcessing = false
     @Published var currentFile: URL?
     @Published var progress: PipelineProgress?
     @Published var lastResult: AppTranscriptionResult?
     @Published var error: String?
-    @Published var settings: PipelineSettings = PipelineSettings()
+    @Published var warning: String?
+    @Published private(set) var processingQueue: [URL] = []
+    @Published var settings: PipelineSettings {
+        didSet { self.persistSettings() }
+    }
+
+    var onFileFinished: ((_ url: URL, _ success: Bool) -> Void)?
+    var onHistoryChanged: (() -> Void)?
 
     private let engine: WhisperKitEngine
     private let diarizationEngine: DiarizationEngine
     private let modelManager: ModelManager
-    private let speakerAssigner = SpeakerAssigner()
-    @Published private(set) var processingQueue: [URL] = []
+    private let paths: AppPaths
+    private let modelReleaseScheduler: ModelReleaseScheduler
+    private var queuedPaths = Set<String>()
+    private var workerTask: Task<Void, Never>?
+    private var currentJobTask: Task<Void, Error>?
 
-    init(modelManager: ModelManager) {
+    init(
+        modelManager: ModelManager,
+        paths: AppPaths = .live,
+        modelIdleTimeout: Duration = TranscriptionPipeline.modelIdleTimeout
+    ) {
+        let engine = WhisperKitEngine(modelManager: modelManager)
+        let diarizationEngine = DiarizationEngine(paths: paths)
+
         self.modelManager = modelManager
-        self.engine = WhisperKitEngine(modelManager: modelManager)
-        self.diarizationEngine = DiarizationEngine()
+        self.paths = paths
+        self.engine = engine
+        self.diarizationEngine = diarizationEngine
+        self.modelReleaseScheduler = ModelReleaseScheduler(delay: modelIdleTimeout) {
+            await diarizationEngine.unloadModels()
+            guard !Task.isCancelled else { return }
+            await engine.unloadModel()
+        }
+        self.settings = Self.loadSettings()
+        try? paths.createRuntimeDirectories()
     }
 
     func enqueue(_ url: URL) {
-        print("[Pipeline] Enqueuing: \(url.lastPathComponent)")
-        self.processingQueue.append(url)
-        if !self.isProcessing {
-            Task { await self.processNext() }
+        let normalizedURL = url.standardizedFileURL
+        let path = normalizedURL.path
+        guard path != self.currentFile?.standardizedFileURL.path,
+              !self.queuedPaths.contains(path)
+        else {
+            return
         }
+
+        self.modelReleaseScheduler.cancel()
+        self.queuedPaths.insert(path)
+        self.processingQueue.append(normalizedURL)
+        self.startWorkerIfNeeded()
     }
 
     func enqueue(_ urls: [URL]) {
-        self.processingQueue.append(contentsOf: urls)
-        if !self.isProcessing {
-            Task { await self.processNext() }
-        }
+        urls.forEach(self.enqueue)
     }
 
     var queueCount: Int {
         self.processingQueue.count
     }
 
-    private func processNext() async {
-        guard !self.processingQueue.isEmpty else {
-            self.isProcessing = false
+    func cancelCurrent() {
+        self.currentJobTask?.cancel()
+    }
+
+    func cancelAll() {
+        self.processingQueue.removeAll()
+        self.queuedPaths.removeAll()
+        self.currentJobTask?.cancel()
+    }
+
+    func releaseModelsAfterCurrentJobStops() async {
+        _ = await self.currentJobTask?.result
+        await self.modelReleaseScheduler.releaseNow()
+    }
+
+    private func startWorkerIfNeeded() {
+        guard self.workerTask == nil else { return }
+        self.workerTask = Task { @MainActor [weak self] in
+            await self?.runQueue()
+        }
+    }
+
+    private func runQueue() async {
+        while !self.processingQueue.isEmpty {
+            let url = self.processingQueue.removeFirst()
+            self.queuedPaths.remove(url.standardizedFileURL.path)
+            self.isProcessing = true
+            self.currentFile = url
+            self.error = nil
+            self.warning = nil
+            let jobSettings = self.settings
+
+            let job = Task { @MainActor in
+                try await self.process(url, settings: jobSettings)
+            }
+            self.currentJobTask = job
+
+            do {
+                try await job.value
+                self.onFileFinished?(url, true)
+            } catch is CancellationError {
+                self.updateProgress(
+                    stage: "cancelled",
+                    percent: 0,
+                    detail: "Cancelled",
+                    filename: url.lastPathComponent
+                )
+                self.onFileFinished?(url, false)
+            } catch {
+                self.handleFailure(error, sourceURL: url)
+                self.onFileFinished?(url, false)
+            }
+
+            self.currentJobTask = nil
             self.currentFile = nil
-            self.progress = nil
-            return
+            self.clearProgressFile()
         }
 
-        self.isProcessing = true
-        let url = self.processingQueue.removeFirst()
-        self.currentFile = url
+        self.isProcessing = false
+        self.progress = nil
+        self.workerTask = nil
+        self.modelReleaseScheduler.schedule()
+    }
 
+    private func process(_ url: URL, settings: PipelineSettings) async throws {
+        let startedAt = Date()
         let filename = url.lastPathComponent
+        self.updateProgress(stage: "loading", percent: 0, detail: "Preparing", filename: filename)
+        let asset = AVURLAsset(url: url)
+        let duration = try? await asset.load(.duration).seconds
+        try Task.checkCancellation()
+        let notificationDuration = duration.flatMap { $0.isFinite ? max(0, $0) : nil } ?? 0
+        NotificationManager.shared.notifyStarted(
+            filename: filename,
+            duration: notificationDuration
+        )
 
-        do {
-            self.updateProgress(stage: "loading", percent: 0, detail: "Preparing...", filename: filename)
+        let modelName = settings.modelName
+        if self.modelManager.modelPath(for: modelName) == nil {
+            try await self.modelManager.downloadModel(modelName) { [weak self] percent, message in
+                Task { @MainActor in
+                    self?.updateProgress(
+                        stage: "loading",
+                        percent: min(4, percent * 0.04),
+                        detail: message,
+                        filename: filename
+                    )
+                }
+            }
+        }
+        try Task.checkCancellation()
 
-            let modelName = self.settings.modelName
-            print("[Pipeline] Using model: \(modelName)")
-            if self.modelManager.modelPath(for: modelName) == nil {
-                print("[Pipeline] Model not found locally, downloading...")
-                try await self.modelManager.downloadModel(modelName) { [weak self] _, message in
+        try await self.engine.loadModel(
+            modelName,
+            computeDevice: settings.computeDevice,
+            onProgress: self.engineProgressHandler(filename: filename)
+        )
+
+        let engineOutput = try await self.engine.transcribe(
+            audioURL: url,
+            language: settings.language.languageCode,
+            onProgress: self.engineProgressHandler(filename: filename)
+        )
+        var result = engineOutput.result
+
+        let filenameDisablesDiarization = url.deletingPathExtension()
+            .lastPathComponent
+            .localizedCaseInsensitiveContains("-nospeakers")
+        if settings.enableDiarization, !filenameDisablesDiarization {
+            self.updateProgress(
+                stage: "diarization",
+                percent: 86,
+                detail: "Identifying speakers",
+                filename: filename
+            )
+
+            do {
+                let diarization = try await self.diarizationEngine.diarize(
+                    audioSamples: engineOutput.audioSamples,
+                    transcription: engineOutput.whisperResults,
+                    numberOfSpeakers: settings.numberOfSpeakers
+                ) { [weak self] fraction, detail in
                     Task { @MainActor in
-                        self?.updateProgress(stage: "loading", percent: 2, detail: message, filename: filename)
+                        self?.updateProgress(
+                            stage: "diarization",
+                            percent: 86 + fraction * 8,
+                            detail: detail,
+                            filename: filename
+                        )
                     }
                 }
-                print("[Pipeline] Model download complete")
-            } else {
-                print("[Pipeline] Model found locally")
+                result = AppTranscriptionResult(
+                    segments: diarization.segments,
+                    language: result.language,
+                    languageConfidence: result.languageConfidence,
+                    audioDuration: result.audioDuration,
+                    processingTime: result.processingTime
+                )
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                self.warning = "Speaker diarization skipped: \(error.localizedDescription)"
+                self.updateProgress(
+                    stage: "diarization",
+                    percent: 94,
+                    detail: self.warning!,
+                    filename: filename
+                )
             }
+        }
+        try Task.checkCancellation()
 
-            try await self.engine.loadModel(
-                modelName,
-                computeUnits: self.settings.computeDevice.mlComputeUnits
-            ) { [weak self] engineProgress in
-                Task { @MainActor in
-                    self?.updateProgress(
-                        stage: engineProgress.stage.rawValue,
-                        percent: engineProgress.percent,
-                        detail: engineProgress.detail,
-                        filename: filename
-                    )
-                }
+        result = AppTranscriptionResult(
+            segments: result.segments,
+            language: result.language,
+            languageConfidence: result.languageConfidence,
+            audioDuration: result.audioDuration,
+            processingTime: Date().timeIntervalSince(startedAt)
+        )
+
+        self.updateProgress(
+            stage: "saving",
+            percent: 95,
+            detail: "Saving transcript",
+            filename: filename
+        )
+        let outputPath = try self.saveTranscription(
+            result: result,
+            sourceURL: url,
+            settings: settings
+        )
+        try self.handlePostTranscription(sourceURL: url)
+        try self.updateHistory(
+            result: result,
+            sourceURL: url,
+            outputPath: outputPath,
+            success: true,
+            error: nil
+        )
+
+        self.lastResult = result
+        self.error = nil
+        self.onHistoryChanged?()
+        self.updateProgress(stage: "complete", percent: 100, detail: "Complete", filename: filename)
+
+        let speakerCount = Set(result.segments.compactMap(\.speaker)).count
+        NotificationManager.shared.notifyCompleted(
+            filename: filename,
+            transcriptPath: outputPath.path,
+            language: result.language,
+            speakerCount: speakerCount
+        )
+    }
+
+    private func engineProgressHandler(
+        filename: String
+    ) -> @Sendable (EngineProgress) -> Void {
+        { [weak self] engineProgress in
+            Task { @MainActor in
+                self?.updateProgress(
+                    stage: engineProgress.stage.rawValue,
+                    percent: engineProgress.percent,
+                    detail: engineProgress.detail,
+                    filename: filename
+                )
             }
+        }
+    }
 
-            var result = try await self.engine.transcribe(audioURL: url) { [weak self] engineProgress in
-                Task { @MainActor in
-                    self?.updateProgress(
-                        stage: engineProgress.stage.rawValue,
-                        percent: engineProgress.percent,
-                        detail: engineProgress.detail,
-                        filename: filename
-                    )
-                }
-            }
+    private func handleFailure(_ failure: Error, sourceURL: URL) {
+        let message = failure.localizedDescription
+        self.error = message
+        self.updateProgress(
+            stage: "error",
+            percent: 0,
+            detail: message,
+            filename: sourceURL.lastPathComponent
+        )
 
-            if self.settings.enableDiarization {
-                self.updateProgress(stage: "diarization", percent: 85, detail: "Identifying speakers...", filename: filename)
-
-                do {
-                    try await self.diarizationEngine.initialize()
-                    let diarizationSegments = try await self.diarizationEngine.diarize(
-                        audioURL: url,
-                        minSpeakers: self.settings.minSpeakers,
-                        maxSpeakers: self.settings.maxSpeakers
-                    )
-
-                    let segmentsWithSpeakers = self.speakerAssigner.assignSpeakers(
-                        to: result.segments,
-                        using: diarizationSegments
-                    )
-                    let normalizedSegments = self.speakerAssigner.normalizedSpeakerLabels(segmentsWithSpeakers)
-
-                    result = AppTranscriptionResult(
-                        segments: normalizedSegments,
-                        language: result.language,
-                        languageConfidence: result.languageConfidence,
-                        audioDuration: result.audioDuration,
-                        processingTime: result.processingTime
-                    )
-                } catch {
-                    self.updateProgress(stage: "diarization", percent: 88, detail: "Diarization skipped: \(error.localizedDescription)", filename: filename)
-                }
-            }
-
-            self.lastResult = result
-            self.error = nil
-
-            self.updateProgress(stage: "saving", percent: 95, detail: "Saving transcript...", filename: filename)
-            await self.saveTranscription(result: result, sourceURL: url)
-
-            self.updateProgress(stage: "complete", percent: 100, detail: "Complete", filename: filename)
-            print("[Pipeline] Completed: \(filename)")
-
-            // Small delay to show completion status before clearing
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
-            self.clearProgressFile()
-
+        do {
+            try self.updateHistory(
+                result: nil,
+                sourceURL: sourceURL,
+                outputPath: nil,
+                success: false,
+                error: message
+            )
+            self.onHistoryChanged?()
         } catch {
-            print("[Pipeline] Error: \(error)")
-            self.error = error.localizedDescription
-            self.updateProgress(stage: "error", percent: 0, detail: error.localizedDescription, filename: filename)
+            self.error = "\(message) History update also failed: \(error.localizedDescription)"
         }
 
-        await self.processNext()
+        NotificationManager.shared.notifyFailed(
+            filename: sourceURL.lastPathComponent,
+            error: message
+        )
     }
 
     private func updateProgress(stage: String, percent: Double, detail: String, filename: String) {
         self.progress = PipelineProgress(
             stage: stage,
-            percent: percent,
+            percent: min(100, max(0, percent)),
             detail: detail,
             filename: filename
         )
-        self.writeProgressFile(stage: stage, percent: percent, detail: detail)
+        self.writeProgressFile(stage: stage, percent: percent, detail: detail, filename: filename)
     }
 
-    private func writeProgressFile(stage: String, percent: Double, detail: String) {
-        let progressFile = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".whisperx/progress.json")
-
+    private func writeProgressFile(stage: String, percent: Double, detail: String, filename: String) {
         let data: [String: Any] = [
+            "filename": filename,
             "stage": stage,
-            "percent": percent,
+            "percent": min(100, max(0, percent)),
             "detail": detail,
             "timestamp": ISO8601DateFormatter().string(from: Date()),
         ]
 
         do {
             try FileManager.default.createDirectory(
-                at: progressFile.deletingLastPathComponent(),
+                at: self.paths.stateDirectory,
                 withIntermediateDirectories: true
             )
-            let jsonData = try JSONSerialization.data(withJSONObject: data)
-            try jsonData.write(to: progressFile)
+            let jsonData = try JSONSerialization.data(withJSONObject: data, options: [.prettyPrinted])
+            try jsonData.write(to: self.paths.progressFile, options: .atomic)
         } catch {
-            // Ignore progress file errors
+            self.warning = "Could not update progress file: \(error.localizedDescription)"
         }
     }
 
     private func clearProgressFile() {
-        let progressFile = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".whisperx/progress.json")
-        try? FileManager.default.removeItem(at: progressFile)
+        try? FileManager.default.removeItem(at: self.paths.progressFile)
     }
 
-    private func saveTranscription(result: AppTranscriptionResult, sourceURL: URL) async {
-        let transcriptsDir = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Documents/whisperx-transcription/transcripts")
-
-        let baseName = sourceURL.deletingPathExtension().lastPathComponent
+    private func saveTranscription(
+        result: AppTranscriptionResult,
+        sourceURL: URL,
+        settings: PipelineSettings
+    ) throws -> URL {
         let formatter = OutputFormatter()
+        let baseName = formatter.availableBaseName(
+            preferred: sourceURL.deletingPathExtension().lastPathComponent,
+            outputDirectory: self.paths.transcripts,
+            formats: settings.outputFormats
+        )
+        let savedFiles = try formatter.saveAll(
+            result: result,
+            baseName: baseName,
+            outputDirectory: self.paths.transcripts,
+            formats: settings.outputFormats,
+            includeSpeakers: result.segments.contains { $0.speaker != nil }
+        )
 
-        do {
-            let savedFiles = try formatter.saveAll(
-                result: result,
-                baseName: baseName,
-                outputDirectory: transcriptsDir,
-                formats: self.settings.outputFormats,
-                includeSpeakers: self.settings.enableDiarization
-            )
-
-            let txtPath = savedFiles.first { $0.pathExtension == "txt" } ?? savedFiles.first!
-            await self.updateHistory(result: result, sourceURL: sourceURL, outputPath: txtPath)
-
-            self.handlePostTranscription(sourceURL: sourceURL)
-        } catch {
-            self.error = "Failed to save transcript: \(error.localizedDescription)"
+        guard let preferredOutput = savedFiles.first(where: { $0.pathExtension == "txt" })
+            ?? savedFiles.first
+        else {
+            throw PipelineError.noOutputFiles
         }
+        return preferredOutput
     }
 
-    private func handlePostTranscription(sourceURL: URL) {
-        let incomingDir = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Documents/whisperx-transcription/incoming")
-        let archiveDir = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Documents/whisperx-transcription/recording_archive")
+    private func handlePostTranscription(sourceURL: URL) throws {
+        let marker = self.paths.incoming.appendingPathComponent(sourceURL.lastPathComponent + ".noarchive")
 
-        let noarchiveMarker = incomingDir.appendingPathComponent(sourceURL.lastPathComponent + ".noarchive")
-
-        if FileManager.default.fileExists(atPath: noarchiveMarker.path) {
-            try? FileManager.default.removeItem(at: sourceURL)
-            try? FileManager.default.removeItem(at: noarchiveMarker)
-        } else {
-            try? FileManager.default.createDirectory(at: archiveDir, withIntermediateDirectories: true)
-            let archivePath = archiveDir.appendingPathComponent(sourceURL.lastPathComponent)
-            try? FileManager.default.moveItem(at: sourceURL, to: archivePath)
+        if FileManager.default.fileExists(atPath: marker.path) {
+            try FileManager.default.removeItem(at: sourceURL)
+            try? FileManager.default.removeItem(at: marker)
+            return
         }
+
+        try FileManager.default.createDirectory(at: self.paths.archive, withIntermediateDirectories: true)
+        let destination = self.paths.availableURL(
+            in: self.paths.archive,
+            preferredName: sourceURL.lastPathComponent
+        )
+        try FileManager.default.moveItem(at: sourceURL, to: destination)
     }
 
-    private func updateHistory(result: AppTranscriptionResult, sourceURL: URL, outputPath: URL) async {
-        let historyFile = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".whisperx/history.json")
-
-        let speakerCount = Set(result.segments.compactMap(\.speaker)).count
-
+    private func updateHistory(
+        result: AppTranscriptionResult?,
+        sourceURL: URL,
+        outputPath: URL?,
+        success: Bool,
+        error: String?
+    ) throws {
         let transcript = Transcript(
             id: UUID().uuidString,
             originalFilename: sourceURL.lastPathComponent,
-            transcriptPath: outputPath.path,
+            transcriptPath: outputPath?.path ?? "",
             completedAt: ISO8601DateFormatter().string(from: Date()),
-            durationSeconds: result.audioDuration,
-            language: result.language,
-            speakerCount: speakerCount,
-            success: true,
-            error: nil
+            durationSeconds: result?.audioDuration ?? 0,
+            language: result?.language ?? "",
+            speakerCount: Set(result?.segments.compactMap(\.speaker) ?? []).count,
+            success: success,
+            error: error
         )
 
-        var history: [String: [Transcript]] = [:]
-        if let data = try? Data(contentsOf: historyFile),
-           let decoded = try? JSONDecoder().decode([String: [Transcript]].self, from: data)
-        {
-            history = decoded
+        var transcripts = try self.loadHistoryRecords()
+        transcripts.insert(transcript, at: 0)
+
+        let encoded = try JSONEncoder().encode(["transcripts": Array(transcripts.prefix(50))])
+        try FileManager.default.createDirectory(
+            at: self.paths.stateDirectory,
+            withIntermediateDirectories: true
+        )
+        try encoded.write(to: self.paths.historyFile, options: .atomic)
+    }
+
+    private func loadHistoryRecords() throws -> [Transcript] {
+        guard FileManager.default.fileExists(atPath: self.paths.historyFile.path) else {
+            return []
         }
 
-        var transcripts = history["transcripts"] ?? []
-        transcripts.insert(transcript, at: 0)
-        history["transcripts"] = transcripts
-
-        if let encoded = try? JSONEncoder().encode(history) {
-            try? encoded.write(to: historyFile)
+        do {
+            let data = try Data(contentsOf: self.paths.historyFile)
+            return try JSONDecoder()
+                .decode([String: [Transcript]].self, from: data)["transcripts"] ?? []
+        } catch {
+            let backupName = "history-corrupt-\(Int(Date().timeIntervalSince1970)).json"
+            let backup = self.paths.availableURL(
+                in: self.paths.stateDirectory,
+                preferredName: backupName
+            )
+            try FileManager.default.moveItem(at: self.paths.historyFile, to: backup)
+            self.warning = "Unreadable history was preserved as \(backup.lastPathComponent)."
+            return []
         }
     }
 
-    func cancelCurrent() {
-        self.processingQueue.removeAll()
+    private func persistSettings() {
+        guard let data = try? JSONEncoder().encode(self.settings) else { return }
+        UserDefaults.standard.set(data, forKey: Self.settingsKey)
+    }
+
+    private static func loadSettings() -> PipelineSettings {
+        guard let data = UserDefaults.standard.data(forKey: self.settingsKey),
+              let settings = try? JSONDecoder().decode(PipelineSettings.self, from: data)
+        else {
+            return PipelineSettings()
+        }
+        return settings
+    }
+
+    private static let settingsKey = "nativePipelineSettings.v1"
+}
+
+enum PipelineError: LocalizedError {
+    case noOutputFiles
+
+    var errorDescription: String? {
+        switch self {
+        case .noOutputFiles:
+            "No transcript output files were produced."
+        }
     }
 }

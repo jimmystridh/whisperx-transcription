@@ -7,22 +7,6 @@ enum TranscriptionStatus: Equatable, Sendable {
     case disconnected
 }
 
-struct TranscriptionProgress: Codable, Sendable {
-    let filename: String
-    let startedAt: String
-    let durationSeconds: Double
-    let progressPercent: Double
-    let stage: String
-
-    enum CodingKeys: String, CodingKey {
-        case filename
-        case startedAt = "started_at"
-        case durationSeconds = "duration_seconds"
-        case progressPercent = "progress_percent"
-        case stage
-    }
-}
-
 struct Transcript: Identifiable, Codable, Sendable {
     let id: String
     let originalFilename: String
@@ -73,54 +57,5 @@ struct Transcript: Identifiable, Codable, Sendable {
         case "en": "🇺🇸"
         default: "🌐"
         }
-    }
-}
-
-struct DaemonState: Codable, Sendable {
-    let status: String
-    let current: TranscriptionProgress?
-    let queue: [String]
-    let history: [Transcript]?
-    let errorMessage: String?
-
-    enum CodingKeys: String, CodingKey {
-        case status, current, queue, history
-        case errorMessage = "error_message"
-    }
-}
-
-struct ProgressFileData: Codable, Sendable {
-    let stage: String
-    let percent: Double
-    let detail: String
-    let timestamp: String
-}
-
-struct DaemonEvent: Codable, Sendable {
-    let event: String
-    let filename: String?
-    let durationSeconds: Double?
-    let percent: Double?
-    let stage: String?
-    let transcriptPath: String?
-    let language: String?
-    let speakerCount: Int?
-    let error: String?
-    let timestamp: String?
-    let id: String?
-
-    // For state event
-    let status: String?
-    let current: TranscriptionProgress?
-    let queue: [String]?
-    let history: [Transcript]?
-    let transcripts: [Transcript]?
-
-    enum CodingKeys: String, CodingKey {
-        case event, filename, percent, stage, language, error, timestamp, id
-        case durationSeconds = "duration_seconds"
-        case transcriptPath = "transcript_path"
-        case speakerCount = "speaker_count"
-        case status, current, queue, history, transcripts
     }
 }

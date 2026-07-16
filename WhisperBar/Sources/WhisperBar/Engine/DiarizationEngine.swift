@@ -1,114 +1,118 @@
-import AVFoundation
-@preconcurrency import FluidAudio
 import Foundation
+import SpeakerKit
+import WhisperKit
 
-struct DiarizationSegment: Sendable {
-    let start: Double
-    let end: Double
-    let speaker: String
+struct DiarizationOutput: Sendable {
+    let segments: [AppTranscriptionSegment]
+    let speakerCount: Int
 }
 
 actor DiarizationEngine {
-    private var diarizer: OfflineDiarizerManager?
-    private var isInitialized: Bool = false
+    private let paths: AppPaths
+    private var speakerKit: SpeakerKit?
 
-    nonisolated func initialize() async throws {
-        let modelsDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-            .appendingPathComponent("WhisperBar/DiarizationModels")
-
-        try FileManager.default.createDirectory(at: modelsDir, withIntermediateDirectories: true)
-
-        let manager = OfflineDiarizerManager()
-        try await manager.prepareModels(directory: modelsDir)
-
-        await self.setDiarizer(manager)
+    init(paths: AppPaths = .live) {
+        self.paths = paths
     }
 
-    private func setDiarizer(_ manager: OfflineDiarizerManager) {
-        self.diarizer = manager
-        self.isInitialized = true
-    }
+    func diarize(
+        audioSamples: [Float],
+        transcription: [TranscriptionResult],
+        numberOfSpeakers: Int?,
+        onProgress: (@Sendable (Double, String) -> Void)? = nil
+    ) async throws -> DiarizationOutput {
+        let speakerKit = try await self.loadSpeakerKit(onProgress: onProgress)
+        try Task.checkCancellation()
 
-    nonisolated func diarize(
-        audioURL: URL,
-        minSpeakers: Int? = nil,
-        maxSpeakers: Int? = nil
-    ) async throws -> [DiarizationSegment] {
-        guard let diarizer = await self.getDiarizer() else {
-            throw DiarizationError.notInitialized
-        }
-
-        let samples = try await self.loadAudio(from: audioURL)
-
-        let result = try await diarizer.process(audio: samples)
-
-        return result.segments.map { segment in
-            DiarizationSegment(
-                start: Double(segment.startTimeSeconds),
-                end: Double(segment.endTimeSeconds),
-                speaker: segment.speakerId
+        let options = PyannoteDiarizationOptions(
+            numberOfSpeakers: numberOfSpeakers,
+            useExclusiveReconciliation: true
+        )
+        let diarization = try await speakerKit.diarize(
+            audioArray: audioSamples,
+            options: options
+        ) { progress in
+            onProgress?(
+                progress.fractionCompleted,
+                "Identifying speakers… \(Int(progress.fractionCompleted * 100))%"
             )
         }
+        try Task.checkCancellation()
+
+        let speakerSegments = diarization
+            .addSpeakerInfo(to: transcription, strategy: .subsegment)
+            .flatMap { $0 }
+        let segments = speakerSegments.map(Self.convert)
+
+        guard !segments.isEmpty else {
+            throw DiarizationError.noAlignedSegments
+        }
+
+        return DiarizationOutput(
+            segments: segments,
+            speakerCount: diarization.speakerCount
+        )
     }
 
-    private func getDiarizer() -> OfflineDiarizerManager? {
-        self.diarizer
+    func unloadModels() async {
+        await self.speakerKit?.unloadModels()
+        self.speakerKit = nil
     }
 
-    nonisolated private func loadAudio(from url: URL) async throws -> [Float] {
-        let audioFile = try AVAudioFile(forReading: url)
-        let format = AVAudioFormat(
-            commonFormat: .pcmFormatFloat32,
-            sampleRate: 16000,
-            channels: 1,
-            interleaved: false
-        )!
-
-        let frameCount = AVAudioFrameCount(audioFile.length)
-        guard let buffer = AVAudioPCMBuffer(pcmFormat: audioFile.processingFormat, frameCapacity: frameCount) else {
-            throw DiarizationError.audioLoadFailed
+    private func loadSpeakerKit(
+        onProgress: (@Sendable (Double, String) -> Void)?
+    ) async throws -> SpeakerKit {
+        if let speakerKit = self.speakerKit {
+            return speakerKit
         }
 
-        try audioFile.read(into: buffer)
+        onProgress?(0, "Preparing SpeakerKit models…")
+        let config = PyannoteConfig(
+            downloadBase: self.paths.speakerModels.path,
+            download: true,
+            load: true,
+            verbose: false
+        )
+        let speakerKit = try await SpeakerKit(config)
+        self.speakerKit = speakerKit
+        onProgress?(0.05, "SpeakerKit models ready")
+        return speakerKit
+    }
 
-        let converter = AVAudioConverter(from: audioFile.processingFormat, to: format)!
-        let ratio = 16000.0 / audioFile.processingFormat.sampleRate
-        let outputFrameCount = AVAudioFrameCount(Double(frameCount) * ratio)
-        guard let outputBuffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: outputFrameCount) else {
-            throw DiarizationError.audioLoadFailed
+    private static func convert(_ segment: SpeakerSegment) -> AppTranscriptionSegment {
+        let fallbackSpeaker = self.label(for: segment.speaker)
+        let words = segment.speakerWords.map { speakerWord in
+            AppWordTiming(
+                word: speakerWord.wordTiming.word,
+                start: Double(speakerWord.wordTiming.start),
+                end: Double(speakerWord.wordTiming.end),
+                speaker: self.label(for: speakerWord.speaker)
+            )
         }
+        let text = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        var error: NSError?
-        converter.convert(to: outputBuffer, error: &error) { _, outStatus in
-            outStatus.pointee = .haveData
-            return buffer
-        }
+        return AppTranscriptionSegment(
+            start: Double(segment.startTime),
+            end: Double(segment.endTime),
+            text: text,
+            words: words,
+            speaker: words.compactMap(\.speaker).first ?? fallbackSpeaker
+        )
+    }
 
-        if let error = error {
-            throw error
-        }
-
-        guard let floatData = outputBuffer.floatChannelData else {
-            throw DiarizationError.audioLoadFailed
-        }
-
-        return Array(UnsafeBufferPointer(start: floatData[0], count: Int(outputBuffer.frameLength)))
+    private static func label(for speaker: SpeakerInfo) -> String? {
+        guard let id = speaker.speakerId else { return nil }
+        return String(format: "SPEAKER_%02d", id)
     }
 }
 
 enum DiarizationError: LocalizedError {
-    case notInitialized
-    case audioLoadFailed
-    case diarizationFailed(String)
+    case noAlignedSegments
 
     var errorDescription: String? {
         switch self {
-        case .notInitialized:
-            "Diarization engine not initialized."
-        case .audioLoadFailed:
-            "Failed to load audio file."
-        case let .diarizationFailed(reason):
-            "Diarization failed: \(reason)"
+        case .noAlignedSegments:
+            "SpeakerKit returned no word-aligned speaker segments."
         }
     }
 }

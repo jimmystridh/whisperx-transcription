@@ -5,6 +5,35 @@ import Testing
 
 @Suite
 struct ModelTests {
+    @MainActor
+    @Test
+    func modelReleaseSchedulerReleasesAfterIdleDelay() async throws {
+        var releaseCount = 0
+        let scheduler = ModelReleaseScheduler(delay: .milliseconds(10)) {
+            releaseCount += 1
+        }
+
+        scheduler.schedule()
+        try await Task.sleep(for: .milliseconds(50))
+
+        #expect(releaseCount == 1)
+    }
+
+    @MainActor
+    @Test
+    func modelReleaseSchedulerCancelsReleaseWhenWorkResumes() async throws {
+        var releaseCount = 0
+        let scheduler = ModelReleaseScheduler(delay: .milliseconds(20)) {
+            releaseCount += 1
+        }
+
+        scheduler.schedule()
+        scheduler.cancel()
+        try await Task.sleep(for: .milliseconds(50))
+
+        #expect(releaseCount == 0)
+    }
+
     @Test
     func transcriptDisplayName() {
         let transcript = Transcript(
@@ -66,39 +95,89 @@ struct ModelTests {
     }
 
     @Test
-    func daemonEventDecoding() throws {
-        let json = """
-        {
-            "event": "started",
-            "filename": "test.m4a",
-            "duration_seconds": 120.5,
-            "timestamp": "2024-01-15T10:30:00Z"
-        }
-        """
+    func pipelineSettingsRoundTrip() throws {
+        var settings = PipelineSettings()
+        settings.language = .swedish
+        settings.numberOfSpeakers = 3
+        settings.outputFormats = [.txt, .srt, .json]
 
-        let data = json.data(using: .utf8)!
-        let event = try JSONDecoder().decode(DaemonEvent.self, from: data)
+        let encoded = try JSONEncoder().encode(settings)
+        let decoded = try JSONDecoder().decode(PipelineSettings.self, from: encoded)
 
-        #expect(event.event == "started")
-        #expect(event.filename == "test.m4a")
-        #expect(event.durationSeconds == 120.5)
+        #expect(decoded.language == .swedish)
+        #expect(decoded.numberOfSpeakers == 3)
+        #expect(decoded.outputFormats == [.txt, .srt, .json])
+        #expect(PipelineSettings().outputFormats == Set(OutputFormat.allCases))
     }
 
     @Test
-    func progressEventDecoding() throws {
-        let json = """
-        {
-            "event": "progress",
-            "percent": 45.5,
-            "stage": "transcribing"
-        }
-        """
+    func outputFormatterWritesPythonCompatibleFormatsWithoutOverwriting() throws {
+        let outputDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: outputDirectory) }
 
-        let data = json.data(using: .utf8)!
-        let event = try JSONDecoder().decode(DaemonEvent.self, from: data)
+        let result = AppTranscriptionResult(
+            segments: [
+                AppTranscriptionSegment(
+                    start: 1.25,
+                    end: 3.5,
+                    text: "Hello world",
+                    words: [
+                        AppWordTiming(
+                            word: " Hello",
+                            start: 1.25,
+                            end: 2,
+                            speaker: "SPEAKER_00"
+                        ),
+                    ],
+                    speaker: "SPEAKER_00"
+                ),
+            ],
+            language: "en",
+            languageConfidence: 0.95,
+            audioDuration: 3.5,
+            processingTime: 1.2
+        )
+        let formatter = OutputFormatter()
+        let files = try formatter.saveAll(
+            result: result,
+            baseName: "meeting",
+            outputDirectory: outputDirectory,
+            formats: Set(OutputFormat.allCases)
+        )
 
-        #expect(event.event == "progress")
-        #expect(event.percent == 45.5)
-        #expect(event.stage == "transcribing")
+        #expect(Set(files.map(\.pathExtension)) == Set(OutputFormat.allCases.map(\.rawValue)))
+        #expect(try String(contentsOf: outputDirectory.appendingPathComponent("meeting.txt")) == "[SPEAKER_00] Hello world\n")
+        #expect(
+            try String(contentsOf: outputDirectory.appendingPathComponent("formats/meeting.srt"))
+                .contains("00:00:01,250 --> 00:00:03,500")
+        )
+
+        let jsonData = try Data(contentsOf: outputDirectory.appendingPathComponent("formats/meeting.json"))
+        let json = try JSONSerialization.jsonObject(with: jsonData) as? [String: Any]
+        #expect(json?["language"] as? String == "en")
+        #expect(
+            formatter.availableBaseName(
+                preferred: "meeting",
+                outputDirectory: outputDirectory,
+                formats: Set(OutputFormat.allCases)
+            ) == "meeting-2"
+        )
+    }
+
+    @Test
+    func appPathsSelectsCollisionSafeArchiveNames() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+
+        let paths = AppPaths(projectRoot: root, appSupport: root, stateDirectory: root)
+        let first = paths.availableURL(in: root, preferredName: "recording.m4a")
+        #expect(first.lastPathComponent == "recording.m4a")
+        try Data().write(to: first)
+
+        let second = paths.availableURL(in: root, preferredName: "recording.m4a")
+        #expect(second.lastPathComponent == "recording-2.m4a")
     }
 }

@@ -1,6 +1,6 @@
 import Foundation
 
-enum OutputFormat: String, CaseIterable, Sendable {
+enum OutputFormat: String, CaseIterable, Codable, Sendable {
     case txt
     case json
     case srt
@@ -23,10 +23,14 @@ enum OutputFormat: String, CaseIterable, Sendable {
 }
 
 struct OutputFormatter: Sendable {
-    func format(_ result: AppTranscriptionResult, as format: OutputFormat, includeSpeakers: Bool = true) -> String {
+    func format(
+        _ result: AppTranscriptionResult,
+        as format: OutputFormat,
+        includeSpeakers: Bool = true
+    ) throws -> String {
         switch format {
         case .txt: self.formatTXT(result, includeSpeakers: includeSpeakers)
-        case .json: self.formatJSON(result)
+        case .json: try self.formatJSON(result)
         case .srt: self.formatSRT(result, includeSpeakers: includeSpeakers)
         case .vtt: self.formatVTT(result, includeSpeakers: includeSpeakers)
         case .tsv: self.formatTSV(result, includeSpeakers: includeSpeakers)
@@ -45,7 +49,7 @@ struct OutputFormatter: Sendable {
         return output
     }
 
-    func formatJSON(_ result: AppTranscriptionResult) -> String {
+    func formatJSON(_ result: AppTranscriptionResult) throws -> String {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
 
@@ -95,10 +99,9 @@ struct OutputFormatter: Sendable {
             }
         )
 
-        guard let data = try? encoder.encode(jsonOutput),
-              let jsonString = String(data: data, encoding: .utf8)
-        else {
-            return "{}"
+        let data = try encoder.encode(jsonOutput)
+        guard let jsonString = String(data: data, encoding: .utf8) else {
+            throw OutputFormatterError.invalidUTF8
         }
 
         return jsonString
@@ -170,6 +173,30 @@ struct OutputFormatter: Sendable {
 }
 
 extension OutputFormatter {
+    func availableBaseName(
+        preferred: String,
+        outputDirectory: URL,
+        formats: Set<OutputFormat>,
+        fileManager: FileManager = .default
+    ) -> String {
+        var candidate = preferred
+        var index = 2
+
+        while formats.contains(where: { format in
+            let directory = format == .txt
+                ? outputDirectory
+                : outputDirectory.appendingPathComponent("formats", isDirectory: true)
+            return fileManager.fileExists(
+                atPath: directory.appendingPathComponent("\(candidate).\(format.fileExtension)").path
+            )
+        }) {
+            candidate = "\(preferred)-\(index)"
+            index += 1
+        }
+
+        return candidate
+    }
+
     func saveAll(
         result: AppTranscriptionResult,
         baseName: String,
@@ -182,7 +209,7 @@ extension OutputFormatter {
         var savedFiles: [URL] = []
 
         for format in formats {
-            let content = self.format(result, as: format, includeSpeakers: includeSpeakers)
+            let content = try self.format(result, as: format, includeSpeakers: includeSpeakers)
             let url: URL
             if format == .txt {
                 url = outputDirectory.appendingPathComponent("\(baseName).\(format.fileExtension)")
@@ -197,5 +224,16 @@ extension OutputFormatter {
         }
 
         return savedFiles
+    }
+}
+
+enum OutputFormatterError: LocalizedError {
+    case invalidUTF8
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidUTF8:
+            "The JSON transcript could not be encoded as UTF-8."
+        }
     }
 }

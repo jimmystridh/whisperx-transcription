@@ -8,7 +8,6 @@ struct TranscriptRow: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            // Status indicator
             if self.transcript.success {
                 Text(self.transcript.languageFlag)
                     .font(.caption)
@@ -18,7 +17,6 @@ struct TranscriptRow: View {
                     .font(.caption)
             }
 
-            // Transcript info
             VStack(alignment: .leading, spacing: 2) {
                 Text(self.transcript.displayName)
                     .lineLimit(1)
@@ -40,12 +38,18 @@ struct TranscriptRow: View {
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)
+
+                if !self.transcript.success, let error = self.transcript.error {
+                    Text(error)
+                        .font(.caption2)
+                        .foregroundStyle(.red)
+                        .lineLimit(2)
+                }
             }
 
             Spacer()
 
-            // Action buttons (shown on hover)
-            if self.isHovered {
+            if self.isHovered, self.transcript.success {
                 Button {
                     self.copyTranscript()
                 } label: {
@@ -72,7 +76,9 @@ struct TranscriptRow: View {
         .contentShape(Rectangle())
         .onHover { self.isHovered = $0 }
         .onTapGesture {
-            self.openInEditor()
+            if self.transcript.success {
+                self.openInEditor()
+            }
         }
     }
 
@@ -86,10 +92,8 @@ struct TranscriptRow: View {
         let path = URL(fileURLWithPath: self.transcript.transcriptPath)
 
         guard FileManager.default.fileExists(atPath: path.path) else {
-            // Try to find a .txt file with the same name in transcripts folder
-            let homeDir = FileManager.default.homeDirectoryForCurrentUser
-            let transcriptsDir = homeDir.appendingPathComponent("Documents/whisperx-transcription/transcripts")
-            let txtPath = transcriptsDir.appendingPathComponent("\(self.transcript.displayName).txt")
+            let txtPath = AppPaths.live.transcripts
+                .appendingPathComponent("\(self.transcript.displayName).txt")
 
             if FileManager.default.fileExists(atPath: txtPath.path),
                let content = try? String(contentsOf: txtPath, encoding: .utf8)
@@ -108,24 +112,18 @@ struct TranscriptRow: View {
 
     private func openInEditor() {
         let path = URL(fileURLWithPath: self.transcript.transcriptPath)
-        let homeDir = FileManager.default.homeDirectoryForCurrentUser
-        let transcriptsDir = homeDir.appendingPathComponent("Documents/whisperx-transcription/transcripts")
-
-        // First try the recorded path
         var targetPath = path
 
-        // If it doesn't exist, try finding it in transcripts folder
         if !FileManager.default.fileExists(atPath: targetPath.path) {
-            let txtPath = transcriptsDir.appendingPathComponent("\(self.transcript.displayName).txt")
+            let txtPath = AppPaths.live.transcripts
+                .appendingPathComponent("\(self.transcript.displayName).txt")
             if FileManager.default.fileExists(atPath: txtPath.path) {
                 targetPath = txtPath
             } else {
-                // Can't find the file
                 return
             }
         }
 
-        // Open with default app (usually TextEdit)
         NSWorkspace.shared.open(targetPath)
     }
 }
