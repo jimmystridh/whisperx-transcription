@@ -97,6 +97,7 @@ logs/
 tmp/
 temp/
 .cache/
+.firecrawl/
 
 # Jupyter Notebook
 .ipynb_checkpoints
