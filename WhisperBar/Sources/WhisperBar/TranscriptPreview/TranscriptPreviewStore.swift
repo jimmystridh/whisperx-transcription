@@ -280,7 +280,7 @@ final class TranscriptPreviewStore: ObservableObject {
         }
     }
 
-    var combinedMarkdown: String {
+    func combinedMarkdown(options: TranscriptMarkdownOptions = .default) -> String {
         var output = "# \(self.title)\n\n"
         if let context = self.calendarContext {
             output += "## Meeting\n\n"
@@ -297,8 +297,12 @@ final class TranscriptPreviewStore: ObservableObject {
         output += "## My notes\n\n\(self.notes)\n\n"
         output += "## Transcript\n\n"
         output += self.snapshot.excerpts.map { excerpt in
-            let speaker = excerpt.speaker.map { "[\($0)] " } ?? ""
-            return "**\(excerpt.timestamp)** \(speaker)\(excerpt.text)"
+            TranscriptMarkdown.line(
+                timestamp: excerpt.timestamp,
+                speaker: excerpt.speaker,
+                text: excerpt.text,
+                options: options
+            )
         }.joined(separator: "\n\n")
         return output
     }

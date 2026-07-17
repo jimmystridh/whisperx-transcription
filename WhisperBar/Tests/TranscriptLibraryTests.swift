@@ -203,6 +203,65 @@ struct TranscriptLibraryTests {
         #expect(!store.canEditSegments)
     }
 
+    // MARK: Markdown copy
+
+    @Test
+    func rendersMarkdownLinesForEveryOptionCombination() {
+        let render = { (options: TranscriptMarkdownOptions) in
+            TranscriptMarkdown.line(
+                timestamp: "0:12",
+                speaker: "Jimmy",
+                text: "Hello everyone",
+                options: options
+            )
+        }
+
+        #expect(render(.default) == "**Jimmy:** Hello everyone")
+        #expect(
+            render(.init(includeTimestamps: true, includeSpeakers: true))
+                == "**0:12 — Jimmy:** Hello everyone"
+        )
+        #expect(
+            render(.init(includeTimestamps: true, includeSpeakers: false))
+                == "**0:12** Hello everyone"
+        )
+        #expect(
+            render(.init(includeTimestamps: false, includeSpeakers: false))
+                == "Hello everyone"
+        )
+
+        let speakerless = TranscriptMarkdown.line(
+            timestamp: "0:12",
+            speaker: nil,
+            text: "Hello everyone",
+            options: .default
+        )
+        #expect(speakerless == "Hello everyone")
+    }
+
+    @Test
+    func combinedMarkdownOmitsTimestampsByDefault() throws {
+        let (root, paths) = try Self.temporaryPaths()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let transcript = try Self.writeTranscriptFixture(paths: paths, baseName: "markdown")
+        let store = TranscriptDetailStore(transcript: transcript, paths: paths)
+
+        let markdown = store.combinedMarkdown()
+        #expect(markdown.contains("**SPEAKER_00:** Original opening line"))
+        #expect(!markdown.contains("**0:00"))
+
+        let bare = store.combinedMarkdown(
+            options: .init(includeTimestamps: false, includeSpeakers: false)
+        )
+        #expect(bare.contains("\nOriginal opening line"))
+        #expect(!bare.contains("SPEAKER_00"))
+
+        let full = store.combinedMarkdown(
+            options: .init(includeTimestamps: true, includeSpeakers: true)
+        )
+        #expect(full.contains("**0:00 — SPEAKER_00:** Original opening line"))
+    }
+
     // MARK: Helpers
 
     private static func makeTranscript(

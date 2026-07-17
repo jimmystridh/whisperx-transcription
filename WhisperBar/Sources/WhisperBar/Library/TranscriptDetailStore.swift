@@ -171,15 +171,19 @@ final class TranscriptDetailStore: ObservableObject {
         }.joined(separator: "\n")
     }
 
-    var combinedMarkdown: String {
+    func combinedMarkdown(options: TranscriptMarkdownOptions = .default) -> String {
         var output = "# \(self.title)\n\n"
         if !self.notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             output += "## My notes\n\n\(self.notes)\n\n"
         }
         output += "## Transcript\n\n"
         output += self.segments.map { segment in
-            let speaker = segment.speaker.map { "[\($0)] " } ?? ""
-            return "**\(segment.timestamp)** \(speaker)\(segment.text)"
+            TranscriptMarkdown.line(
+                timestamp: segment.timestamp,
+                speaker: segment.speaker,
+                text: segment.text,
+                options: options
+            )
         }.joined(separator: "\n\n")
         return output
     }

@@ -18,6 +18,10 @@ struct TranscriptDetailView: View {
     @State private var isNotesVisible: Bool
     @State private var copyConfirmation: String?
     @State private var errorMessage: String?
+    @AppStorage(TranscriptMarkdownOptions.includeTimestampsKey)
+    private var markdownIncludesTimestamps = false
+    @AppStorage(TranscriptMarkdownOptions.includeSpeakersKey)
+    private var markdownIncludesSpeakers = true
 
     init(transcript: Transcript) {
         _store = StateObject(wrappedValue: TranscriptDetailStore(transcript: transcript))
@@ -26,6 +30,13 @@ struct TranscriptDetailView: View {
 
     private var visibleSegments: [EditableTranscriptSegment] {
         self.store.segments(matching: self.searchQuery)
+    }
+
+    private var markdownOptions: TranscriptMarkdownOptions {
+        TranscriptMarkdownOptions(
+            includeTimestamps: self.markdownIncludesTimestamps,
+            includeSpeakers: self.markdownIncludesSpeakers
+        )
     }
 
     var body: some View {
@@ -150,11 +161,18 @@ struct TranscriptDetailView: View {
             }
             .disabled(self.store.plainTextTranscript.isEmpty)
 
-            Button {
-                self.copy(self.store.combinedMarkdown, confirmation: "Note + transcript copied")
+            Menu {
+                Toggle("Include Timestamps", isOn: self.$markdownIncludesTimestamps)
+                Toggle("Include Speaker Names", isOn: self.$markdownIncludesSpeakers)
             } label: {
                 Label("Copy as Markdown", systemImage: "doc.richtext")
+            } primaryAction: {
+                self.copy(
+                    self.store.combinedMarkdown(options: self.markdownOptions),
+                    confirmation: "Note + transcript copied"
+                )
             }
+            .fixedSize()
             .disabled(self.store.segments.isEmpty)
 
             if self.store.transcript.speakerCount > 0 || !self.store.orderedSpeakers.isEmpty {

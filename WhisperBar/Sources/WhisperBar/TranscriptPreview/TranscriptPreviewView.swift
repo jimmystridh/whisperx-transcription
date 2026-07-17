@@ -5,6 +5,10 @@ import SwiftUI
 struct TranscriptPreviewView: View {
     @ObservedObject var store: TranscriptPreviewStore
     @State private var searchQuery = ""
+    @AppStorage(TranscriptMarkdownOptions.includeTimestampsKey)
+    private var markdownIncludesTimestamps = false
+    @AppStorage(TranscriptMarkdownOptions.includeSpeakersKey)
+    private var markdownIncludesSpeakers = true
 
     private var excerpts: [TranscriptPreviewExcerpt] {
         self.store.excerpts(matching: self.searchQuery)
@@ -28,10 +32,13 @@ struct TranscriptPreviewView: View {
         }
         .toolbar {
             ToolbarItemGroup {
-                Button {
-                    self.copyMeetingNote()
+                Menu {
+                    Toggle("Include Timestamps", isOn: self.$markdownIncludesTimestamps)
+                    Toggle("Include Speaker Names", isOn: self.$markdownIncludesSpeakers)
                 } label: {
                     Label("Copy Meeting Note", systemImage: "doc.on.doc")
+                } primaryAction: {
+                    self.copyMeetingNote()
                 }
 
                 Button {
@@ -272,8 +279,15 @@ struct TranscriptPreviewView: View {
     }
 
     private func copyMeetingNote() {
+        let options = TranscriptMarkdownOptions(
+            includeTimestamps: self.markdownIncludesTimestamps,
+            includeSpeakers: self.markdownIncludesSpeakers
+        )
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(self.store.combinedMarkdown, forType: .string)
+        NSPasteboard.general.setString(
+            self.store.combinedMarkdown(options: options),
+            forType: .string
+        )
     }
 
     private func participantSummary(
