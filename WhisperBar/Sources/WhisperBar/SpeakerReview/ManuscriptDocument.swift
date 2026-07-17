@@ -338,11 +338,18 @@ struct ManuscriptDocument {
     }
 }
 
+protocol TranscriptFormatConvertible {
+    func serializedData() throws -> Data
+    func transcriptionResult() -> AppTranscriptionResult
+}
+
+extension ManuscriptDocument: TranscriptFormatConvertible {}
+
 struct ManuscriptWriter {
     let artifacts: TranscriptArtifacts
     var fileManager: FileManager = .default
 
-    func save(_ document: ManuscriptDocument) throws {
+    func save(_ document: some TranscriptFormatConvertible) throws {
         var payloads: [(url: URL, data: Data)] = [
             (self.artifacts.jsonURL, try document.serializedData()),
         ]

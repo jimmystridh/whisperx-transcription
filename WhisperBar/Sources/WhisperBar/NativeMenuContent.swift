@@ -56,6 +56,15 @@ struct NativeMenuContent: View {
                         .padding(.horizontal, 6)
                         .background(Capsule().fill(.quaternary))
                 }
+                if !self.historyStore.transcripts.isEmpty {
+                    Button("View All") {
+                        TranscriptLibraryWindowManager.shared.open()
+                    }
+                    .buttonStyle(.plain)
+                    .font(.caption)
+                    .foregroundStyle(Color.accentColor)
+                    .help("Browse, read, and edit every transcript")
+                }
             }
 
             if self.historyStore.transcripts.count > 3 {
@@ -100,6 +109,14 @@ struct NativeMenuContent: View {
             EngineStatusSection(store: self.store)
 
             Divider()
+
+            Button {
+                TranscriptLibraryWindowManager.shared.open()
+            } label: {
+                Label("Transcript Library", systemImage: "books.vertical")
+            }
+            .buttonStyle(.plain)
+            .keyboardShortcut("l", modifiers: [.command])
 
             if let latest = self.historyStore.transcripts.first, latest.success {
                 if latest.speakerCount > 0 {
