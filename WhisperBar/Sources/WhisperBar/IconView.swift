@@ -9,6 +9,7 @@ struct IconView: View {
     private var stableKey: String {
         switch self.status {
         case .idle: "idle"
+        case .recordingMeeting: "recording-meeting"
         case let .transcribing(_, currentStage): "transcribing-\(currentStage)"
         case .error: "error"
         case .disconnected: "disconnected"
@@ -22,6 +23,11 @@ struct IconView: View {
                 case .idle:
                     Image(systemName: "waveform")
                         .symbolRenderingMode(.hierarchical)
+
+                case .recordingMeeting:
+                    Image(systemName: "record.circle.fill")
+                        .foregroundStyle(.red)
+                        .symbolEffect(.pulse)
 
                 case let .transcribing(_, currentStage):
                     self.iconForStage(currentStage)
@@ -38,6 +44,9 @@ struct IconView: View {
                 }
             }
 
+            Text("WB")
+                .font(.caption2.weight(.semibold))
+
             if case .transcribing = self.status, self.showProgress {
                 Text("\(Int(self.progress))%")
                     .font(.caption2)
@@ -51,6 +60,10 @@ struct IconView: View {
     @ViewBuilder
     private func iconForStage(_ stage: String) -> some View {
         switch stage {
+        case "draft", "draft_ready":
+            Image(systemName: "bolt.waveform")
+                .symbolEffect(.variableColor.iterative)
+
         case "loading":
             Image(systemName: "waveform.path.ecg")
                 .symbolEffect(.pulse)
@@ -119,6 +132,10 @@ enum IconRenderer {
             switch status {
             case .idle:
                 trackColor.setFill()
+                barPath.fill()
+
+            case .recordingMeeting:
+                NSColor.systemRed.setFill()
                 barPath.fill()
 
             case .transcribing:

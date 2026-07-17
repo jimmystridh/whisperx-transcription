@@ -1,15 +1,16 @@
 import SwiftUI
+import OSLog
 
 @main
 struct WhisperBarApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var settings = SettingsStore()
-    @StateObject private var nativeStore = NativeTranscriptionStore()
+    @StateObject private var nativeStore: NativeTranscriptionStore
     @StateObject private var historyStore: HistoryStore
     @State private var isInserted = true
-    @State private var hasStarted = false
 
     init() {
+        _nativeStore = StateObject(wrappedValue: NativeTranscriptionStore.shared)
         _historyStore = StateObject(wrappedValue: HistoryStore())
     }
 
@@ -20,9 +21,6 @@ struct WhisperBarApp: App {
                 historyStore: self.historyStore,
                 settings: self.settings
             )
-            .task {
-                await self.startIfNeeded()
-            }
         } label: {
             IconView(
                 status: self.nativeStore.status,
@@ -30,22 +28,23 @@ struct WhisperBarApp: App {
                 showProgress: self.settings.showProgressInIcon
             )
             .help("WhisperBar")
-            .task {
-                await self.startIfNeeded()
-            }
         }
         .menuBarExtraStyle(.window)
     }
-
-    private func startIfNeeded() async {
-        guard !self.hasStarted else { return }
-        self.hasStarted = true
-        await self.nativeStore.start()
-    }
 }
 
+@MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_: Notification) {
+        Logger(subsystem: "com.whisperx.whisperbar", category: "lifecycle")
+            .notice("WhisperBar finished launching")
         NotificationManager.shared.requestAuthorization()
+        NativeTranscriptionStore.shared.start()
     }
+
+    func application(_: NSApplication, open urls: [URL]) {
+        guard let transcriptURL = urls.first else { return }
+        TranscriptPreviewWindowManager.shared.open(fileURL: transcriptURL)
+    }
+
 }

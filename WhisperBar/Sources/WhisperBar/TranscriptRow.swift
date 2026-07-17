@@ -8,7 +8,11 @@ struct TranscriptRow: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            if self.transcript.success {
+            if self.transcript.isDraft {
+                Image(systemName: "bolt.fill")
+                    .foregroundStyle(.orange)
+                    .font(.caption)
+            } else if self.transcript.success {
                 Text(self.transcript.languageFlag)
                     .font(.caption)
             } else {
@@ -23,12 +27,34 @@ struct TranscriptRow: View {
                     .truncationMode(.middle)
                     .fontWeight(self.isHovered ? .medium : .regular)
 
+                if self.transcript.customTitle != nil,
+                   self.transcript.displayName != self.transcript.sourceDisplayName
+                {
+                    Text(self.transcript.sourceDisplayName)
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+
                 HStack(spacing: 4) {
+                    if self.transcript.isDraft {
+                        Text("DRAFT")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(.orange)
+                    }
+
                     Text(self.transcript.formattedDuration)
 
                     if self.transcript.speakerCount > 0 {
                         Text("•")
                         Text("\(self.transcript.speakerCount) speaker\(self.transcript.speakerCount == 1 ? "" : "s")")
+                    }
+
+                    if self.transcript.hasManualNotes {
+                        Text("•")
+                        Label("notes", systemImage: "note.text")
+                            .labelStyle(.titleAndIcon)
                     }
 
                     if let date = self.transcript.completedDate {
@@ -39,10 +65,10 @@ struct TranscriptRow: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
-                if !self.transcript.success, let error = self.transcript.error {
+                if let error = self.transcript.error {
                     Text(error)
                         .font(.caption2)
-                        .foregroundStyle(.red)
+                        .foregroundStyle(self.transcript.success ? .orange : .red)
                         .lineLimit(2)
                 }
             }
@@ -60,13 +86,33 @@ struct TranscriptRow: View {
                 .help("Copy transcript to clipboard")
 
                 Button {
-                    self.openInEditor()
+                    self.openMeetingNote()
                 } label: {
-                    Image(systemName: "square.and.pencil")
+                    Image(systemName: "note.text")
                         .font(.caption)
                 }
                 .buttonStyle(.borderless)
-                .help("Open in editor")
+                .help("Open meeting note and transcript")
+
+                if self.transcript.speakerCount > 0 {
+                    Button {
+                        SpeakerReviewWindowManager.shared.open(transcript: self.transcript)
+                    } label: {
+                        Image(systemName: "person.crop.circle.badge.questionmark")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Review and name speakers")
+                }
+
+                Button {
+                    self.openInExternalEditor()
+                } label: {
+                    Image(systemName: "arrow.up.forward.app")
+                        .font(.caption)
+                }
+                .buttonStyle(.borderless)
+                .help("Open transcript in the default app")
             }
         }
         .padding(.vertical, 4)
@@ -77,7 +123,7 @@ struct TranscriptRow: View {
         .onHover { self.isHovered = $0 }
         .onTapGesture {
             if self.transcript.success {
-                self.openInEditor()
+                self.openMeetingNote()
             }
         }
     }
@@ -93,7 +139,7 @@ struct TranscriptRow: View {
 
         guard FileManager.default.fileExists(atPath: path.path) else {
             let txtPath = AppPaths.live.transcripts
-                .appendingPathComponent("\(self.transcript.displayName).txt")
+                .appendingPathComponent("\(self.transcript.sourceDisplayName).txt")
 
             if FileManager.default.fileExists(atPath: txtPath.path),
                let content = try? String(contentsOf: txtPath, encoding: .utf8)
@@ -110,13 +156,17 @@ struct TranscriptRow: View {
         }
     }
 
-    private func openInEditor() {
+    private func openMeetingNote() {
+        TranscriptPreviewWindowManager.shared.open(transcript: self.transcript)
+    }
+
+    private func openInExternalEditor() {
         let path = URL(fileURLWithPath: self.transcript.transcriptPath)
         var targetPath = path
 
         if !FileManager.default.fileExists(atPath: targetPath.path) {
             let txtPath = AppPaths.live.transcripts
-                .appendingPathComponent("\(self.transcript.displayName).txt")
+                .appendingPathComponent("\(self.transcript.sourceDisplayName).txt")
             if FileManager.default.fileExists(atPath: txtPath.path) {
                 targetPath = txtPath
             } else {

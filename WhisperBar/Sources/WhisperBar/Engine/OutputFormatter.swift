@@ -58,6 +58,8 @@ struct OutputFormatter: Sendable {
             let languageConfidence: Double
             let audioDuration: Double
             let processingTime: Double
+            let transcriptPhase: TranscriptPhase
+            let modelName: String?
             let segments: [JSONSegment]
         }
 
@@ -81,6 +83,8 @@ struct OutputFormatter: Sendable {
             languageConfidence: result.languageConfidence,
             audioDuration: result.audioDuration,
             processingTime: result.processingTime,
+            transcriptPhase: result.transcriptPhase,
+            modelName: result.modelName,
             segments: result.segments.map { segment in
                 JSONSegment(
                     start: segment.start,

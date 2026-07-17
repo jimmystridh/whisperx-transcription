@@ -14,7 +14,11 @@ struct NativeMenuContent: View {
             return Array(self.historyStore.transcripts.prefix(self.settings.maxRecentTranscripts))
         }
         return self.historyStore.transcripts
-            .filter { $0.originalFilename.localizedCaseInsensitiveContains(self.searchQuery) }
+            .filter {
+                $0.displayName.localizedCaseInsensitiveContains(self.searchQuery)
+                    || $0.originalFilename.localizedCaseInsensitiveContains(self.searchQuery)
+                    || $0.manualNotes.localizedCaseInsensitiveContains(self.searchQuery)
+            }
             .prefix(self.settings.maxRecentTranscripts)
             .map { $0 }
     }
@@ -22,6 +26,11 @@ struct NativeMenuContent: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             AddFilesButton()
+
+            MeetingRecordingSection(
+                store: self.store,
+                liveTranscriber: self.store.liveMeetingTranscriber
+            )
 
             NativeStatusSection(
                 status: self.store.status,
@@ -93,14 +102,35 @@ struct NativeMenuContent: View {
             Divider()
 
             if let latest = self.historyStore.transcripts.first, latest.success {
+                if latest.speakerCount > 0 {
+                    Button {
+                        SpeakerReviewWindowManager.shared.open(transcript: latest)
+                    } label: {
+                        Label("Review Speakers in Latest Transcript", systemImage: "person.wave.2")
+                    }
+                    .buttonStyle(.plain)
+                    .keyboardShortcut("r", modifiers: [.command])
+                }
+
                 Button {
                     self.openLatestTranscript()
                 } label: {
-                    Label("Open Latest Transcript", systemImage: "doc.text")
+                    Label(
+                        latest.isDraft ? "Open Latest Live Note" : "Open Latest Meeting Note",
+                        systemImage: "note.text"
+                    )
                 }
                 .buttonStyle(.plain)
                 .keyboardShortcut("o", modifiers: [.command])
             }
+
+            Button {
+                SpeakerReviewWindowManager.shared.chooseManuscript()
+            } label: {
+                Label("Review a Transcript…", systemImage: "person.text.rectangle")
+            }
+            .buttonStyle(.plain)
+            .keyboardShortcut("r", modifiers: [.command, .shift])
 
             Button {
                 NSWorkspace.shared.open(self.historyStore.transcriptsFolder)
@@ -124,6 +154,15 @@ struct NativeMenuContent: View {
                 Toggle("Notifications", isOn: self.$settings.notificationsEnabled)
                 Toggle("Show Progress in Icon", isOn: self.$settings.showProgressInIcon)
                 Toggle("Launch at Login", isOn: self.$settings.launchAtLogin)
+                Toggle("Automatically Record Meetings", isOn: Binding(
+                    get: { self.store.automaticMeetingRecordingEnabled },
+                    set: { self.store.setAutomaticMeetingRecordingEnabled($0) }
+                ))
+
+                CalendarSettingsMenu(
+                    store: self.store,
+                    service: self.store.calendarService
+                )
 
                 Divider()
 
@@ -131,6 +170,27 @@ struct NativeMenuContent: View {
                     get: { self.store.pipeline.settings.enableDiarization },
                     set: { self.store.pipeline.settings.enableDiarization = $0 }
                 ))
+                Toggle("Fast Draft Before Final", isOn: Binding(
+                    get: { self.store.pipeline.settings.enableFastDraft },
+                    set: { self.store.pipeline.settings.enableFastDraft = $0 }
+                ))
+
+                if self.store.pipeline.settings.enableFastDraft {
+                    Menu("Fast Draft Model") {
+                        ForEach([WhisperModel.tiny, .base, .small], id: \.self) { model in
+                            Button {
+                                self.store.pipeline.settings.draftModelName = model.rawValue
+                            } label: {
+                                HStack {
+                                    Text(model.displayName)
+                                    if self.store.pipeline.settings.draftModelName == model.rawValue {
+                                        Image(systemName: "checkmark")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
 
                 Menu("Language") {
                     ForEach(TranscriptionLanguage.allCases, id: \.self) { language in
@@ -177,9 +237,17 @@ struct NativeMenuContent: View {
 
                 Menu("Output Formats") {
                     ForEach(OutputFormat.allCases, id: \.self) { format in
-                        Toggle(format.displayName, isOn: Binding(
-                            get: { self.store.pipeline.settings.outputFormats.contains(format) },
+                        Toggle(
+                            format == .txt || format == .json
+                                ? "\(format.displayName) (Meeting Notes)"
+                                : format.displayName,
+                            isOn: Binding(
+                            get: {
+                                format == .txt || format == .json
+                                    || self.store.pipeline.settings.outputFormats.contains(format)
+                            },
                             set: { enabled in
+                                guard format != .txt, format != .json else { return }
                                 if enabled {
                                     self.store.pipeline.settings.outputFormats.insert(format)
                                 } else if self.store.pipeline.settings.outputFormats.count > 1 {
@@ -187,10 +255,11 @@ struct NativeMenuContent: View {
                                 }
                             }
                         ))
+                        .disabled(format == .txt || format == .json)
                     }
                 }
 
-                Menu("Whisper Model") {
+                Menu("Final Whisper Model") {
                     ForEach(WhisperModel.allCases, id: \.self) { model in
                         Button {
                             self.store.pipeline.settings.modelName = model.rawValue
@@ -242,14 +311,210 @@ struct NativeMenuContent: View {
         .onChange(of: self.store.historyRevision) {
             Task { await self.historyStore.refresh() }
         }
+        .onReceive(NotificationCenter.default.publisher(for: .transcriptNoteDidChange)) { _ in
+            Task { await self.historyStore.refresh() }
+        }
     }
 
     private func openLatestTranscript() {
         guard let latest = self.historyStore.transcripts.first,
               latest.success else { return }
+        TranscriptPreviewWindowManager.shared.open(transcript: latest)
+    }
+}
 
-        let transcriptURL = URL(fileURLWithPath: latest.transcriptPath)
-        NSWorkspace.shared.open(transcriptURL)
+@MainActor
+struct MeetingRecordingSection: View {
+    @ObservedObject var store: NativeTranscriptionStore
+    @ObservedObject var liveTranscriber: LiveMeetingTranscriber
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            switch self.store.meetingCapture.state {
+            case .stopped:
+                Label("Meeting detection off", systemImage: "video.slash")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+            case .monitoring:
+                Label("Watching for meetings", systemImage: "video.badge.ellipsis")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+            case let .starting(target):
+                HStack {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Starting \(target.displayName) recording…")
+                        .font(.caption)
+                }
+
+            case let .recording(target, startedAt):
+                HStack {
+                    Image(systemName: "record.circle.fill")
+                        .foregroundStyle(.red)
+                        .symbolEffect(.pulse)
+                    Text("Recording \(target.displayName)")
+                        .font(.headline)
+                    Spacer()
+                    TimelineView(.periodic(from: .now, by: 1)) { context in
+                        Text(Self.duration(from: startedAt, to: context.date))
+                            .font(.caption)
+                            .monospacedDigit()
+                    }
+                }
+
+                Text(target.windowTitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+
+                if self.liveTranscriber.draftURL != nil {
+                    HStack(spacing: 5) {
+                        Image(systemName: "bolt.waveform.fill")
+                            .foregroundStyle(.orange)
+                        Text("Live transcript · \(self.liveTranscriber.excerptCount) excerpts")
+                            .font(.caption.weight(.medium))
+                        Spacer()
+                        Button("Open Note") {
+                            if let reference = self.liveTranscriber.noteReference {
+                                TranscriptPreviewWindowManager.shared.open(liveReference: reference)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                } else {
+                    HStack(spacing: 5) {
+                        ProgressView()
+                            .controlSize(.mini)
+                        Text(self.liveTranscriber.statusText)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+
+                if self.liveTranscriber.draftURL == nil,
+                   let reference = self.liveTranscriber.noteReference
+                {
+                    Button {
+                        TranscriptPreviewWindowManager.shared.open(liveReference: reference)
+                    } label: {
+                        Label("Take Meeting Notes", systemImage: "square.and.pencil")
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if let liveError = self.liveTranscriber.lastError {
+                    Label(liveError, systemImage: "exclamationmark.triangle")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                        .lineLimit(2)
+                }
+
+                HStack(spacing: 12) {
+                    Button {
+                        Task { await self.store.stopMeetingRecording() }
+                    } label: {
+                        Label("Stop and Transcribe", systemImage: "stop.circle.fill")
+                    }
+                    .buttonStyle(.plain)
+
+                    Button(role: .destructive) {
+                        Task { await self.store.abortMeetingRecording() }
+                    } label: {
+                        Label("Abort", systemImage: "xmark.circle")
+                    }
+                    .buttonStyle(.plain)
+                }
+
+            case let .finishing(target):
+                HStack {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Finishing \(target.displayName) recording…")
+                        .font(.caption)
+                }
+
+            case let .error(message):
+                Label(message, systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .lineLimit(3)
+                if message.contains("Screen & System Audio") {
+                    Button("Open Screen Recording Settings") {
+                        Self.openScreenRecordingSettings()
+                    }
+                    .buttonStyle(.plain)
+                }
+                Button("Check Permission Now") {
+                    self.store.meetingCapture.retryDetection()
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private static func duration(from start: Date, to end: Date) -> String {
+        let elapsed = max(0, Int(end.timeIntervalSince(start)))
+        return String(format: "%02d:%02d", elapsed / 60, elapsed % 60)
+    }
+
+    private static func openScreenRecordingSettings() {
+        guard let url = URL(
+            string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+        ) else {
+            return
+        }
+        NSWorkspace.shared.open(url)
+    }
+}
+
+@MainActor
+private struct CalendarSettingsMenu: View {
+    @ObservedObject var store: NativeTranscriptionStore
+    @ObservedObject var service: MeetingCalendarService
+
+    var body: some View {
+        Menu("Google Calendar") {
+            Label(
+                self.service.connectionState.displayText,
+                systemImage: self.service.connectionState.isConnected
+                    ? "calendar.badge.checkmark"
+                    : "calendar.badge.exclamationmark"
+            )
+
+            Divider()
+
+            Button("Connect or Refresh") {
+                Task { await self.store.requestCalendarAccess() }
+            }
+
+            if self.service.connectionState == .denied {
+                Button("Open Calendar Privacy Settings") {
+                    Self.openCalendarPrivacySettings()
+                }
+            }
+
+            Button("Open Internet Accounts") {
+                Self.openInternetAccounts()
+            }
+        }
+    }
+
+    private static func openCalendarPrivacySettings() {
+        guard let url = URL(
+            string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Calendars"
+        ) else { return }
+        NSWorkspace.shared.open(url)
+    }
+
+    private static func openInternetAccounts() {
+        guard let url = URL(
+            string: "x-apple.systempreferences:com.apple.Internet-Accounts-Settings.extension"
+        ) else { return }
+        NSWorkspace.shared.open(url)
     }
 }
 
@@ -307,6 +572,18 @@ struct NativeStatusSection: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
+        case let .recordingMeeting(name):
+            HStack {
+                Image(systemName: "record.circle.fill")
+                    .foregroundStyle(.red)
+                    .symbolEffect(.pulse)
+                Text("Recording \(name)")
+                    .font(.headline)
+            }
+            Text("Capturing meeting audio and microphone")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
         case let .transcribing(filename, stage):
             HStack {
                 Image(systemName: "waveform")
@@ -357,6 +634,8 @@ struct NativeStatusSection: View {
 
     private func stageDescription(_ stage: String) -> String {
         switch stage {
+        case "draft": "Creating a fast draft..."
+        case "draft_ready": "Draft ready; preparing the final transcript..."
         case "loading": "Loading audio..."
         case "detecting": "Detecting language..."
         case "transcribing": "Transcribing speech..."
@@ -412,7 +691,7 @@ struct EngineStatusSection: View {
                 }
             } else {
                 Button {
-                    Task { await self.store.start() }
+                    self.store.start()
                 } label: {
                     Label("Start Engine", systemImage: "play.fill")
                 }

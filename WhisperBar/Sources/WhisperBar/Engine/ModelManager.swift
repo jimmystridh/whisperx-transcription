@@ -3,6 +3,7 @@ import WhisperKit
 
 enum WhisperModel: String, CaseIterable, Codable, Sendable {
     case tiny = "openai_whisper-tiny"
+    case base = "openai_whisper-base"
     case small = "openai_whisper-small"
     case medium = "openai_whisper-medium"
     case largeV3 = "openai_whisper-large-v3-v20240930_626MB"
@@ -10,7 +11,8 @@ enum WhisperModel: String, CaseIterable, Codable, Sendable {
 
     var displayName: String {
         switch self {
-        case .tiny: "Tiny"
+        case .tiny: "Tiny (Fastest)"
+        case .base: "Base (Fast Draft)"
         case .small: "Small"
         case .medium: "Medium"
         case .largeV3: "Large v3 (Best Accuracy)"

@@ -14,7 +14,9 @@ struct ModelTests {
         }
 
         scheduler.schedule()
-        try await Task.sleep(for: .milliseconds(50))
+        for _ in 0 ..< 100 where releaseCount == 0 {
+            try await Task.sleep(for: .milliseconds(10))
+        }
 
         #expect(releaseCount == 1)
     }
@@ -100,6 +102,8 @@ struct ModelTests {
         settings.language = .swedish
         settings.numberOfSpeakers = 3
         settings.outputFormats = [.txt, .srt, .json]
+        settings.enableFastDraft = true
+        settings.draftModelName = WhisperModel.base.rawValue
 
         let encoded = try JSONEncoder().encode(settings)
         let decoded = try JSONDecoder().decode(PipelineSettings.self, from: encoded)
@@ -107,7 +111,30 @@ struct ModelTests {
         #expect(decoded.language == .swedish)
         #expect(decoded.numberOfSpeakers == 3)
         #expect(decoded.outputFormats == [.txt, .srt, .json])
+        #expect(decoded.enableFastDraft)
+        #expect(decoded.draftModelName == WhisperModel.base.rawValue)
         #expect(PipelineSettings().outputFormats == Set(OutputFormat.allCases))
+        #expect(PipelineSettings().enableFastDraft)
+    }
+
+    @Test
+    func legacyPipelineSettingsEnableFastDraftByDefault() throws {
+        let legacyData = Data(
+            """
+            {
+              "enableDiarization": true,
+              "outputFormats": ["txt", "json"],
+              "computeDevice": "auto",
+              "modelName": "openai_whisper-large-v3-v20240930_turbo_632MB",
+              "language": "automatic"
+            }
+            """.utf8
+        )
+
+        let settings = try JSONDecoder().decode(PipelineSettings.self, from: legacyData)
+
+        #expect(settings.enableFastDraft)
+        #expect(settings.draftModelName == WhisperModel.base.rawValue)
     }
 
     @Test

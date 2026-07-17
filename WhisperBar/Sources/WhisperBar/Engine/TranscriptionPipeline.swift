@@ -58,11 +58,62 @@ struct PipelineProgress: Sendable {
 
 struct PipelineSettings: Codable, Sendable {
     var enableDiarization = true
+    var enableFastDraft = true
     var outputFormats = Set(OutputFormat.allCases)
     var numberOfSpeakers: Int?
     var computeDevice = ComputeDevice.automatic
     var modelName = WhisperModel.largeV3Turbo.rawValue
+    var draftModelName = WhisperModel.base.rawValue
     var language = TranscriptionLanguage.automatic
+
+    enum CodingKeys: String, CodingKey {
+        case enableDiarization
+        case enableFastDraft
+        case outputFormats
+        case numberOfSpeakers
+        case computeDevice
+        case modelName
+        case draftModelName
+        case language
+    }
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.enableDiarization = try container.decodeIfPresent(
+            Bool.self,
+            forKey: .enableDiarization
+        ) ?? true
+        self.enableFastDraft = try container.decodeIfPresent(
+            Bool.self,
+            forKey: .enableFastDraft
+        ) ?? true
+        self.outputFormats = try container.decodeIfPresent(
+            Set<OutputFormat>.self,
+            forKey: .outputFormats
+        ) ?? Set(OutputFormat.allCases)
+        self.numberOfSpeakers = try container.decodeIfPresent(
+            Int.self,
+            forKey: .numberOfSpeakers
+        )
+        self.computeDevice = try container.decodeIfPresent(
+            ComputeDevice.self,
+            forKey: .computeDevice
+        ) ?? .automatic
+        self.modelName = try container.decodeIfPresent(
+            String.self,
+            forKey: .modelName
+        ) ?? WhisperModel.largeV3Turbo.rawValue
+        self.draftModelName = try container.decodeIfPresent(
+            String.self,
+            forKey: .draftModelName
+        ) ?? WhisperModel.base.rawValue
+        self.language = try container.decodeIfPresent(
+            TranscriptionLanguage.self,
+            forKey: .language
+        ) ?? .automatic
+    }
 }
 
 @MainActor
@@ -83,10 +134,11 @@ final class TranscriptionPipeline: ObservableObject {
     var onFileFinished: ((_ url: URL, _ success: Bool) -> Void)?
     var onHistoryChanged: (() -> Void)?
 
-    private let engine: WhisperKitEngine
+    private let engine: any NativeTranscriptionEngine
     private let diarizationEngine: DiarizationEngine
     private let modelManager: ModelManager
     private let paths: AppPaths
+    private let noteRepository: TranscriptNoteRepository
     private let modelReleaseScheduler: ModelReleaseScheduler
     private var queuedPaths = Set<String>()
     private var workerTask: Task<Void, Never>?
@@ -95,13 +147,15 @@ final class TranscriptionPipeline: ObservableObject {
     init(
         modelManager: ModelManager,
         paths: AppPaths = .live,
-        modelIdleTimeout: Duration = TranscriptionPipeline.modelIdleTimeout
+        modelIdleTimeout: Duration = TranscriptionPipeline.modelIdleTimeout,
+        engine providedEngine: (any NativeTranscriptionEngine)? = nil
     ) {
-        let engine = WhisperKitEngine(modelManager: modelManager)
+        let engine = providedEngine ?? WhisperKitEngine(modelManager: modelManager)
         let diarizationEngine = DiarizationEngine(paths: paths)
 
         self.modelManager = modelManager
         self.paths = paths
+        self.noteRepository = TranscriptNoteRepository(paths: paths)
         self.engine = engine
         self.diarizationEngine = diarizationEngine
         self.modelReleaseScheduler = ModelReleaseScheduler(delay: modelIdleTimeout) {
@@ -167,9 +221,16 @@ final class TranscriptionPipeline: ObservableObject {
             self.error = nil
             self.warning = nil
             let jobSettings = self.settings
+            let liveDraft = self.existingLiveDraft(for: url)
+            let historyID = liveDraft?.historyID ?? UUID().uuidString
 
             let job = Task { @MainActor in
-                try await self.process(url, settings: jobSettings)
+                try await self.process(
+                    url,
+                    settings: jobSettings,
+                    historyID: historyID,
+                    liveDraft: liveDraft
+                )
             }
             self.currentJobTask = job
 
@@ -177,6 +238,10 @@ final class TranscriptionPipeline: ObservableObject {
                 try await job.value
                 self.onFileFinished?(url, true)
             } catch is CancellationError {
+                self.recordProcessingIssueIfOutputExists(
+                    historyID: historyID,
+                    message: "Final transcription was cancelled."
+                )
                 self.updateProgress(
                     stage: "cancelled",
                     percent: 0,
@@ -185,7 +250,7 @@ final class TranscriptionPipeline: ObservableObject {
                 )
                 self.onFileFinished?(url, false)
             } catch {
-                self.handleFailure(error, sourceURL: url)
+                self.handleFailure(error, sourceURL: url, historyID: historyID)
                 self.onFileFinished?(url, false)
             }
 
@@ -200,8 +265,12 @@ final class TranscriptionPipeline: ObservableObject {
         self.modelReleaseScheduler.schedule()
     }
 
-    private func process(_ url: URL, settings: PipelineSettings) async throws {
-        let startedAt = Date()
+    private func process(
+        _ url: URL,
+        settings: PipelineSettings,
+        historyID: String,
+        liveDraft: LiveDraftHandoff?
+    ) async throws {
         let filename = url.lastPathComponent
         self.updateProgress(stage: "loading", percent: 0, detail: "Preparing", filename: filename)
         let asset = AVURLAsset(url: url)
@@ -213,31 +282,94 @@ final class TranscriptionPipeline: ObservableObject {
             duration: notificationDuration
         )
 
-        let modelName = settings.modelName
-        if self.modelManager.modelPath(for: modelName) == nil {
-            try await self.modelManager.downloadModel(modelName) { [weak self] percent, message in
-                Task { @MainActor in
-                    self?.updateProgress(
-                        stage: "loading",
-                        percent: min(4, percent * 0.04),
-                        detail: message,
-                        filename: filename
-                    )
-                }
+        let producesDraft = liveDraft == nil
+            && settings.enableFastDraft
+            && settings.draftModelName != settings.modelName
+        let outputFormats = settings.outputFormats.union([.txt, .json])
+        let formatter = OutputFormatter()
+        let baseName = liveDraft?.baseName ?? formatter.availableBaseName(
+            preferred: url.deletingPathExtension().lastPathComponent,
+            outputDirectory: self.paths.transcripts,
+            formats: outputFormats
+        )
+        var draftWasPublished = liveDraft != nil
+
+        if producesDraft {
+            let draftStartedAt = Date()
+            do {
+                let draftOutput = try await self.transcribe(
+                    url,
+                    modelName: settings.draftModelName,
+                    language: settings.language,
+                    computeDevice: settings.computeDevice,
+                    pass: .draft,
+                    filename: filename,
+                    finalStartsAfterDraft: false
+                )
+                let draftResult = AppTranscriptionResult(
+                    segments: draftOutput.result.segments,
+                    language: draftOutput.result.language,
+                    languageConfidence: draftOutput.result.languageConfidence,
+                    audioDuration: draftOutput.result.audioDuration,
+                    processingTime: Date().timeIntervalSince(draftStartedAt),
+                    transcriptPhase: .draft,
+                    modelName: settings.draftModelName
+                )
+
+                self.updateProgress(
+                    stage: "draft",
+                    percent: 38,
+                    detail: "Publishing fast draft",
+                    filename: filename
+                )
+                let draftPath = try self.saveTranscription(
+                    result: draftResult,
+                    baseName: baseName,
+                    formats: outputFormats
+                )
+                try self.updateHistory(
+                    id: historyID,
+                    result: draftResult,
+                    sourceURL: url,
+                    outputPath: draftPath,
+                    success: true,
+                    error: nil
+                )
+                self.lastResult = draftResult
+                self.onHistoryChanged?()
+                draftWasPublished = true
+                NotificationManager.shared.notifyDraftReady(
+                    filename: filename,
+                    transcriptPath: draftPath.path
+                )
+                self.updateProgress(
+                    stage: "draft_ready",
+                    percent: 40,
+                    detail: "Draft ready; refining with the final model",
+                    filename: filename
+                )
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                self.warning = "Fast draft skipped: \(error.localizedDescription)"
+                self.updateProgress(
+                    stage: "loading",
+                    percent: 0,
+                    detail: "Draft unavailable; starting final transcription",
+                    filename: filename
+                )
             }
         }
-        try Task.checkCancellation()
 
-        try await self.engine.loadModel(
-            modelName,
+        let finalStartedAt = Date()
+        let engineOutput = try await self.transcribe(
+            url,
+            modelName: settings.modelName,
+            language: settings.language,
             computeDevice: settings.computeDevice,
-            onProgress: self.engineProgressHandler(filename: filename)
-        )
-
-        let engineOutput = try await self.engine.transcribe(
-            audioURL: url,
-            language: settings.language.languageCode,
-            onProgress: self.engineProgressHandler(filename: filename)
+            pass: .final,
+            filename: filename,
+            finalStartsAfterDraft: draftWasPublished
         )
         var result = engineOutput.result
 
@@ -245,10 +377,12 @@ final class TranscriptionPipeline: ObservableObject {
             .lastPathComponent
             .localizedCaseInsensitiveContains("-nospeakers")
         if settings.enableDiarization, !filenameDisablesDiarization {
+            let diarizationStart = draftWasPublished ? 92.0 : 86.0
+            let diarizationSpan = draftWasPublished ? 5.0 : 8.0
             self.updateProgress(
                 stage: "diarization",
-                percent: 86,
-                detail: "Identifying speakers",
+                percent: diarizationStart,
+                detail: "Final pass: identifying speakers",
                 filename: filename
             )
 
@@ -261,8 +395,8 @@ final class TranscriptionPipeline: ObservableObject {
                     Task { @MainActor in
                         self?.updateProgress(
                             stage: "diarization",
-                            percent: 86 + fraction * 8,
-                            detail: detail,
+                            percent: diarizationStart + fraction * diarizationSpan,
+                            detail: "Final pass: \(detail)",
                             filename: filename
                         )
                     }
@@ -280,7 +414,7 @@ final class TranscriptionPipeline: ObservableObject {
                 self.warning = "Speaker diarization skipped: \(error.localizedDescription)"
                 self.updateProgress(
                     stage: "diarization",
-                    percent: 94,
+                    percent: diarizationStart + diarizationSpan,
                     detail: self.warning!,
                     filename: filename
                 )
@@ -293,33 +427,35 @@ final class TranscriptionPipeline: ObservableObject {
             language: result.language,
             languageConfidence: result.languageConfidence,
             audioDuration: result.audioDuration,
-            processingTime: Date().timeIntervalSince(startedAt)
+            processingTime: Date().timeIntervalSince(finalStartedAt),
+            transcriptPhase: .final,
+            modelName: settings.modelName
         )
 
         self.updateProgress(
             stage: "saving",
-            percent: 95,
-            detail: "Saving transcript",
+            percent: 98,
+            detail: "Replacing draft with final transcript",
             filename: filename
         )
         let outputPath = try self.saveTranscription(
             result: result,
-            sourceURL: url,
-            settings: settings
+            baseName: baseName,
+            formats: outputFormats
         )
-        try self.handlePostTranscription(sourceURL: url)
         try self.updateHistory(
+            id: historyID,
             result: result,
             sourceURL: url,
             outputPath: outputPath,
             success: true,
             error: nil
         )
-
         self.lastResult = result
         self.error = nil
         self.onHistoryChanged?()
-        self.updateProgress(stage: "complete", percent: 100, detail: "Complete", filename: filename)
+        try self.handlePostTranscription(sourceURL: url)
+        self.updateProgress(stage: "complete", percent: 100, detail: "Final transcript ready", filename: filename)
 
         let speakerCount = Set(result.segments.compactMap(\.speaker)).count
         NotificationManager.shared.notifyCompleted(
@@ -330,22 +466,93 @@ final class TranscriptionPipeline: ObservableObject {
         )
     }
 
+    private func transcribe(
+        _ url: URL,
+        modelName: String,
+        language: TranscriptionLanguage,
+        computeDevice: ComputeDevice,
+        pass: TranscriptionPass,
+        filename: String,
+        finalStartsAfterDraft: Bool
+    ) async throws -> EngineTranscriptionOutput {
+        if self.modelManager.modelPath(for: modelName) == nil {
+            try await self.modelManager.downloadModel(modelName) { [weak self] percent, message in
+                Task { @MainActor in
+                    let mappedPercent = self?.mapProgress(
+                        min(4, percent * 0.04),
+                        pass: pass,
+                        finalStartsAfterDraft: finalStartsAfterDraft
+                    ) ?? 0
+                    self?.updateProgress(
+                        stage: pass.stageName(for: .loading),
+                        percent: mappedPercent,
+                        detail: pass.detailPrefix + message,
+                        filename: filename
+                    )
+                }
+            }
+        }
+        try Task.checkCancellation()
+
+        try await self.engine.loadModel(
+            modelName,
+            computeDevice: computeDevice,
+            onProgress: self.engineProgressHandler(
+                filename: filename,
+                pass: pass,
+                finalStartsAfterDraft: finalStartsAfterDraft
+            )
+        )
+
+        return try await self.engine.transcribe(
+            audioURL: url,
+            language: language.languageCode,
+            onProgress: self.engineProgressHandler(
+                filename: filename,
+                pass: pass,
+                finalStartsAfterDraft: finalStartsAfterDraft
+            )
+        )
+    }
+
     private func engineProgressHandler(
-        filename: String
+        filename: String,
+        pass: TranscriptionPass,
+        finalStartsAfterDraft: Bool
     ) -> @Sendable (EngineProgress) -> Void {
         { [weak self] engineProgress in
             Task { @MainActor in
-                self?.updateProgress(
-                    stage: engineProgress.stage.rawValue,
-                    percent: engineProgress.percent,
-                    detail: engineProgress.detail,
+                guard let self else { return }
+                self.updateProgress(
+                    stage: pass.stageName(for: engineProgress.stage),
+                    percent: self.mapProgress(
+                        engineProgress.percent,
+                        pass: pass,
+                        finalStartsAfterDraft: finalStartsAfterDraft
+                    ),
+                    detail: pass.detailPrefix + engineProgress.detail,
                     filename: filename
                 )
             }
         }
     }
 
-    private func handleFailure(_ failure: Error, sourceURL: URL) {
+    private func mapProgress(
+        _ rawPercent: Double,
+        pass: TranscriptionPass,
+        finalStartsAfterDraft: Bool
+    ) -> Double {
+        switch pass {
+        case .draft:
+            rawPercent * 0.44
+        case .final where finalStartsAfterDraft:
+            40 + rawPercent * 0.6
+        case .final:
+            rawPercent
+        }
+    }
+
+    private func handleFailure(_ failure: Error, sourceURL: URL, historyID: String) {
         let message = failure.localizedDescription
         self.error = message
         self.updateProgress(
@@ -356,13 +563,19 @@ final class TranscriptionPipeline: ObservableObject {
         )
 
         do {
-            try self.updateHistory(
-                result: nil,
-                sourceURL: sourceURL,
-                outputPath: nil,
-                success: false,
-                error: message
-            )
+            if !self.recordProcessingIssueIfOutputExists(
+                historyID: historyID,
+                message: message
+            ) {
+                try self.updateHistory(
+                    id: historyID,
+                    result: nil,
+                    sourceURL: sourceURL,
+                    outputPath: nil,
+                    success: false,
+                    error: message
+                )
+            }
             self.onHistoryChanged?()
         } catch {
             self.error = "\(message) History update also failed: \(error.localizedDescription)"
@@ -411,20 +624,15 @@ final class TranscriptionPipeline: ObservableObject {
 
     private func saveTranscription(
         result: AppTranscriptionResult,
-        sourceURL: URL,
-        settings: PipelineSettings
+        baseName: String,
+        formats: Set<OutputFormat>
     ) throws -> URL {
         let formatter = OutputFormatter()
-        let baseName = formatter.availableBaseName(
-            preferred: sourceURL.deletingPathExtension().lastPathComponent,
-            outputDirectory: self.paths.transcripts,
-            formats: settings.outputFormats
-        )
         let savedFiles = try formatter.saveAll(
             result: result,
             baseName: baseName,
             outputDirectory: self.paths.transcripts,
-            formats: settings.outputFormats,
+            formats: formats,
             includeSpeakers: result.segments.contains { $0.speaker != nil }
         )
 
@@ -454,6 +662,7 @@ final class TranscriptionPipeline: ObservableObject {
     }
 
     private func updateHistory(
+        id: String,
         result: AppTranscriptionResult?,
         sourceURL: URL,
         outputPath: URL?,
@@ -461,7 +670,7 @@ final class TranscriptionPipeline: ObservableObject {
         error: String?
     ) throws {
         let transcript = Transcript(
-            id: UUID().uuidString,
+            id: id,
             originalFilename: sourceURL.lastPathComponent,
             transcriptPath: outputPath?.path ?? "",
             completedAt: ISO8601DateFormatter().string(from: Date()),
@@ -469,12 +678,78 @@ final class TranscriptionPipeline: ObservableObject {
             language: result?.language ?? "",
             speakerCount: Set(result?.segments.compactMap(\.speaker) ?? []).count,
             success: success,
-            error: error
+            error: error,
+            transcriptPhase: result?.transcriptPhase ?? .final,
+            modelName: result?.modelName
         )
 
         var transcripts = try self.loadHistoryRecords()
-        transcripts.insert(transcript, at: 0)
+        if let index = transcripts.firstIndex(where: { $0.id == id }) {
+            transcripts[index] = transcript
+            let updated = transcripts.remove(at: index)
+            transcripts.insert(updated, at: 0)
+        } else {
+            transcripts.insert(transcript, at: 0)
+        }
 
+        try self.writeHistoryRecords(transcripts)
+
+        if let outputPath {
+            let baseName = outputPath.deletingPathExtension().lastPathComponent
+            let reference = TranscriptNoteReference(
+                documentID: id,
+                baseName: baseName,
+                originalFilename: sourceURL.lastPathComponent,
+                paths: self.paths
+            )
+            do {
+                try self.noteRepository.prepare(reference: reference)
+            } catch {
+                self.warning = "Transcript ready, but its meeting note could not be created: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    @discardableResult
+    private func recordProcessingIssueIfOutputExists(
+        historyID: String,
+        message: String
+    ) -> Bool {
+        do {
+            var transcripts = try self.loadHistoryRecords()
+            guard let index = transcripts.firstIndex(where: { $0.id == historyID }),
+                  transcripts[index].success
+            else {
+                return false
+            }
+
+            let existing = transcripts[index]
+            let issuePrefix = existing.isDraft
+                ? "Draft available; final transcription failed"
+                : "Transcript ready; post-processing failed"
+            transcripts[index] = Transcript(
+                id: existing.id,
+                originalFilename: existing.originalFilename,
+                transcriptPath: existing.transcriptPath,
+                completedAt: existing.completedAt,
+                durationSeconds: existing.durationSeconds,
+                language: existing.language,
+                speakerCount: existing.speakerCount,
+                success: true,
+                error: "\(issuePrefix): \(message)",
+                transcriptPhase: existing.transcriptPhase,
+                modelName: existing.modelName
+            )
+            try self.writeHistoryRecords(transcripts)
+            self.onHistoryChanged?()
+            return true
+        } catch {
+            self.warning = "Could not update draft status: \(error.localizedDescription)"
+            return false
+        }
+    }
+
+    private func writeHistoryRecords(_ transcripts: [Transcript]) throws {
         let encoded = try JSONEncoder().encode(["transcripts": Array(transcripts.prefix(50))])
         try FileManager.default.createDirectory(
             at: self.paths.stateDirectory,
@@ -504,6 +779,26 @@ final class TranscriptionPipeline: ObservableObject {
         }
     }
 
+    private func existingLiveDraft(for sourceURL: URL) -> LiveDraftHandoff? {
+        guard let transcripts = try? self.loadHistoryRecords(),
+              let draft = transcripts.first(where: {
+                  $0.isDraft
+                      && $0.success
+                      && $0.originalFilename == sourceURL.lastPathComponent
+                      && FileManager.default.fileExists(atPath: $0.transcriptPath)
+              })
+        else {
+            return nil
+        }
+
+        let transcriptURL = URL(fileURLWithPath: draft.transcriptPath)
+        return LiveDraftHandoff(
+            historyID: draft.id,
+            baseName: transcriptURL.deletingPathExtension().lastPathComponent,
+            transcriptPath: transcriptURL
+        )
+    }
+
     private func persistSettings() {
         guard let data = try? JSONEncoder().encode(self.settings) else { return }
         UserDefaults.standard.set(data, forKey: Self.settingsKey)
@@ -519,6 +814,25 @@ final class TranscriptionPipeline: ObservableObject {
     }
 
     private static let settingsKey = "nativePipelineSettings.v1"
+}
+
+private enum TranscriptionPass: Sendable {
+    case draft
+    case final
+
+    var detailPrefix: String {
+        switch self {
+        case .draft: "Fast draft: "
+        case .final: "Final pass: "
+        }
+    }
+
+    func stageName(for stage: TranscriptionStage) -> String {
+        switch self {
+        case .draft: "draft"
+        case .final: stage.rawValue
+        }
+    }
 }
 
 enum PipelineError: LocalizedError {

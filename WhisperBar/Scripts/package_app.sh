@@ -44,6 +44,12 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << 'EOF'
     <string>14.0</string>
     <key>LSUIElement</key>
     <true/>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>WhisperBar records your microphone together with meeting audio for transcription.</string>
+    <key>NSCalendarsFullAccessUsageDescription</key>
+    <string>WhisperBar reads your calendar to identify recorded meetings and attach their title, organizer, and invitees to your meeting notes.</string>
+    <key>NSCalendarsUsageDescription</key>
+    <string>WhisperBar reads your calendar to identify recorded meetings and attach their title, organizer, and invitees to your meeting notes.</string>
     <key>NSHumanReadableCopyright</key>
     <string>Copyright © 2026</string>
 </dict>
@@ -51,7 +57,15 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << 'EOF'
 EOF
 
 echo -n "APPL????" > "$APP_BUNDLE/Contents/PkgInfo"
-codesign --force --deep --sign - "$APP_BUNDLE"
+
+SIGNING_IDENTITY="${WHISPERBAR_SIGNING_IDENTITY:-$(
+    security find-identity -v -p codesigning 2>/dev/null \
+        | awk '/Apple Development|Developer ID Application/ { print $2; exit }'
+)}"
+SIGNING_IDENTITY="${SIGNING_IDENTITY:--}"
+
+echo "Signing with identity: $SIGNING_IDENTITY"
+codesign --force --deep --timestamp=none --sign "$SIGNING_IDENTITY" "$APP_BUNDLE"
 
 echo "App bundle created at: $APP_BUNDLE"
 echo ""

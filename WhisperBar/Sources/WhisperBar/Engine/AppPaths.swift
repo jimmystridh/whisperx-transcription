@@ -44,12 +44,20 @@ struct AppPaths: Sendable {
         self.projectRoot.appendingPathComponent("recording_archive", isDirectory: true)
     }
 
+    var transcriptNotes: URL {
+        self.transcripts.appendingPathComponent("notes", isDirectory: true)
+    }
+
     var whisperModels: URL {
         self.appSupport.appendingPathComponent("Models", isDirectory: true)
     }
 
     var speakerModels: URL {
         self.appSupport.appendingPathComponent("SpeakerModels", isDirectory: true)
+    }
+
+    var meetingCaptureTemp: URL {
+        self.appSupport.appendingPathComponent("MeetingCapture", isDirectory: true)
     }
 
     var historyFile: URL {
@@ -65,8 +73,10 @@ struct AppPaths: Sendable {
             self.incoming,
             self.transcripts,
             self.archive,
+            self.transcriptNotes,
             self.whisperModels,
             self.speakerModels,
+            self.meetingCaptureTemp,
             self.stateDirectory,
         ] {
             try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)

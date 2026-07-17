@@ -39,6 +39,26 @@ struct AppTranscriptionResult: Sendable {
     let languageConfidence: Double
     let audioDuration: Double
     let processingTime: Double
+    let transcriptPhase: TranscriptPhase
+    let modelName: String?
+
+    init(
+        segments: [AppTranscriptionSegment],
+        language: String,
+        languageConfidence: Double,
+        audioDuration: Double,
+        processingTime: Double,
+        transcriptPhase: TranscriptPhase = .final,
+        modelName: String? = nil
+    ) {
+        self.segments = segments
+        self.language = language
+        self.languageConfidence = languageConfidence
+        self.audioDuration = audioDuration
+        self.processingTime = processingTime
+        self.transcriptPhase = transcriptPhase
+        self.modelName = modelName
+    }
 }
 
 struct EngineTranscriptionOutput: Sendable {
@@ -59,6 +79,30 @@ struct EngineProgress: Sendable {
     let stage: TranscriptionStage
     let percent: Double
     let detail: String
+}
+
+protocol NativeTranscriptionEngine: Sendable {
+    func loadModel(
+        _ modelName: String,
+        computeDevice: ComputeDevice,
+        onProgress: (@Sendable (EngineProgress) -> Void)?
+    ) async throws
+
+    func transcribe(
+        audioURL: URL,
+        language: String?,
+        onProgress: (@Sendable (EngineProgress) -> Void)?
+    ) async throws -> EngineTranscriptionOutput
+
+    func unloadModel() async
+}
+
+protocol LiveDraftTranscriptionEngine: NativeTranscriptionEngine {
+    func transcribe(
+        audioSamples: [Float],
+        language: String?,
+        onProgress: (@Sendable (EngineProgress) -> Void)?
+    ) async throws -> EngineTranscriptionOutput
 }
 
 enum TranscriptionLanguage: String, CaseIterable, Codable, Sendable {
@@ -175,7 +219,7 @@ actor WhisperKitEngine {
         language: String? = nil,
         onProgress: (@Sendable (EngineProgress) -> Void)? = nil
     ) async throws -> EngineTranscriptionOutput {
-        guard let whisperKit = self.whisperKit else {
+        guard self.whisperKit != nil else {
             throw WhisperKitEngineError.modelNotLoaded
         }
 
@@ -187,6 +231,44 @@ actor WhisperKitEngine {
 
         guard !audioSamples.isEmpty else {
             throw WhisperKitEngineError.emptyAudio
+        }
+
+        return try await self.transcribe(
+            audioSamples: audioSamples,
+            language: language,
+            onProgress: onProgress,
+            startedAt: startTime
+        )
+    }
+
+    func transcribe(
+        audioSamples: [Float],
+        language: String? = nil,
+        onProgress: (@Sendable (EngineProgress) -> Void)? = nil
+    ) async throws -> EngineTranscriptionOutput {
+        guard self.whisperKit != nil else {
+            throw WhisperKitEngineError.modelNotLoaded
+        }
+        guard !audioSamples.isEmpty else {
+            throw WhisperKitEngineError.emptyAudio
+        }
+
+        return try await self.transcribe(
+            audioSamples: audioSamples,
+            language: language,
+            onProgress: onProgress,
+            startedAt: Date()
+        )
+    }
+
+    private func transcribe(
+        audioSamples: [Float],
+        language: String?,
+        onProgress: (@Sendable (EngineProgress) -> Void)?,
+        startedAt startTime: Date
+    ) async throws -> EngineTranscriptionOutput {
+        guard let whisperKit = self.whisperKit else {
+            throw WhisperKitEngineError.modelNotLoaded
         }
 
         let audioDuration = Double(audioSamples.count) / Double(WhisperKit.sampleRate)
@@ -304,6 +386,8 @@ actor WhisperKitEngine {
         return minutes > 0 ? "\(minutes)m \(seconds)s" : "\(seconds)s"
     }
 }
+
+extension WhisperKitEngine: LiveDraftTranscriptionEngine {}
 
 enum WhisperKitEngineError: LocalizedError {
     case modelNotLoaded
