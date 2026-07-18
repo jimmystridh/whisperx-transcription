@@ -4,14 +4,21 @@ import OSLog
 @main
 struct WhisperBarApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-    @StateObject private var settings = SettingsStore()
+    @StateObject private var settings: SettingsStore
     @StateObject private var nativeStore: NativeTranscriptionStore
     @StateObject private var historyStore: HistoryStore
+    @StateObject private var nagScheduler: MeetingNagScheduler
     @State private var isInserted = true
 
     init() {
+        let settings = SettingsStore()
+        _settings = StateObject(wrappedValue: settings)
         _nativeStore = StateObject(wrappedValue: NativeTranscriptionStore.shared)
         _historyStore = StateObject(wrappedValue: HistoryStore())
+        _nagScheduler = StateObject(wrappedValue: MeetingNagScheduler(
+            calendarService: NativeTranscriptionStore.shared.calendarService,
+            settings: settings
+        ))
     }
 
     var body: some Scene {

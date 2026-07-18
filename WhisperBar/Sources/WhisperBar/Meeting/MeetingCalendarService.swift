@@ -289,6 +289,54 @@ final class MeetingCalendarService: ObservableObject {
         return match
     }
 
+    func upcomingEvents(
+        from now: Date = Date(),
+        lookahead: TimeInterval = 2 * 60 * 60
+    ) -> [UpcomingCalendarEvent] {
+        guard EKEventStore.authorizationStatus(for: .event) == .fullAccess else { return [] }
+        let predicate = self.eventStore.predicateForEvents(
+            withStart: now.addingTimeInterval(-6 * 60 * 60),
+            end: now.addingTimeInterval(lookahead),
+            calendars: self.eventStore.calendars(for: .event)
+        )
+        return self.eventStore.events(matching: predicate)
+            .filter { event in
+                guard !event.isAllDay, event.status != .canceled, event.endDate > now else {
+                    return false
+                }
+                let ownStatus = event.attendees?
+                    .first(where: \.isCurrentUser)?
+                    .participantStatus
+                return ownStatus != .declined
+            }
+            .map { event in
+                let candidate = Self.candidate(event)
+                return UpcomingCalendarEvent(
+                    id: candidate.eventIdentifier,
+                    title: candidate.title,
+                    startDate: candidate.startDate,
+                    endDate: candidate.endDate,
+                    meetingURL: candidate.meetingURL,
+                    calendarColorHex: Self.hexString(from: event.calendar.cgColor)
+                )
+            }
+            .sorted { $0.startDate < $1.startDate }
+    }
+
+    private static func hexString(from cgColor: CGColor?) -> String? {
+        guard let cgColor,
+              let color = NSColor(cgColor: cgColor)?.usingColorSpace(.sRGB)
+        else {
+            return nil
+        }
+        return String(
+            format: "#%02X%02X%02X",
+            Int(round(color.redComponent * 255)),
+            Int(round(color.greenComponent * 255)),
+            Int(round(color.blueComponent * 255))
+        )
+    }
+
     private func requestFullAccess() async throws -> Bool {
         try await withCheckedThrowingContinuation { continuation in
             self.eventStore.requestFullAccessToEvents { granted, error in

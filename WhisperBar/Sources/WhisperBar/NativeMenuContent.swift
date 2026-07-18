@@ -175,6 +175,28 @@ struct NativeMenuContent: View {
                     get: { self.store.automaticMeetingRecordingEnabled },
                     set: { self.store.setAutomaticMeetingRecordingEnabled($0) }
                 ))
+                Toggle("Full-Screen Meeting Alerts", isOn: self.$settings.meetingNagEnabled)
+
+                if self.settings.meetingNagEnabled {
+                    Menu("Alert Before Meeting") {
+                        ForEach([0, 1, 2, 3, 5, 10], id: \.self) { minutes in
+                            Button {
+                                self.settings.meetingNagLeadMinutes = minutes
+                            } label: {
+                                HStack {
+                                    Text(
+                                        minutes == 0
+                                            ? "When the event starts"
+                                            : "^[\(minutes) minute](inflect: true) before"
+                                    )
+                                    if self.settings.meetingNagLeadMinutes == minutes {
+                                        Image(systemName: "checkmark")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
 
                 CalendarSettingsMenu(
                     store: self.store,
