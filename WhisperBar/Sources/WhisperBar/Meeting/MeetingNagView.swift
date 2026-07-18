@@ -31,6 +31,7 @@ struct MeetingNagView: View {
             }
             .padding(.horizontal, 60)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .preferredColorScheme(.dark)
         .ignoresSafeArea()
     }

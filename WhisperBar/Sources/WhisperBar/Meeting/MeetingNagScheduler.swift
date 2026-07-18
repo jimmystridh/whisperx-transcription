@@ -68,7 +68,7 @@ final class MeetingNagScheduler: ObservableObject {
         let view = MeetingNagView(
             event: event,
             onJoin: { [weak self] url in
-                NSWorkspace.shared.open(url)
+                MeetingLinkOpener.open(url)
                 self?.dismiss(event)
             },
             onDismiss: { [weak self] in
@@ -85,8 +85,10 @@ final class MeetingNagScheduler: ObservableObject {
         guard let screen = NSScreen.main ?? NSScreen.screens.first else { return }
         let window = self.window ?? Self.makeWindow()
         self.window = window
+        let hostingController = NSHostingController(rootView: view)
+        hostingController.sizingOptions = []
+        window.contentViewController = hostingController
         window.setFrame(screen.frame, display: true)
-        window.contentViewController = NSHostingController(rootView: view)
         self.visibleEventKey = event.occurrenceKey
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)

@@ -175,6 +175,41 @@ struct MeetingNagTests {
     }
 
     @Test
+    func recognizesGoogleMeetLinks() throws {
+        #expect(MeetingLinkOpener.isGoogleMeetLink(
+            try #require(URL(string: "https://meet.google.com/abc-defg-hij"))
+        ))
+        #expect(!MeetingLinkOpener.isGoogleMeetLink(
+            try #require(URL(string: "https://zoom.us/j/123456"))
+        ))
+        #expect(!MeetingLinkOpener.isGoogleMeetLink(
+            try #require(URL(string: "https://evil.example/meet.google.com"))
+        ))
+    }
+
+    @Test
+    func findsGoogleMeetPWAIncludingSuffixedInstalls() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        #expect(MeetingLinkOpener.googleMeetApp(searchingIn: [root]) == nil)
+
+        let resolvedMatch = { (expected: URL) in
+            MeetingLinkOpener.googleMeetApp(searchingIn: [root])?
+                .resolvingSymlinksInPath().path == expected.resolvingSymlinksInPath().path
+        }
+
+        let suffixed = root.appendingPathComponent("Google Meet 1.app", isDirectory: true)
+        try FileManager.default.createDirectory(at: suffixed, withIntermediateDirectories: true)
+        #expect(resolvedMatch(suffixed))
+
+        let exact = root.appendingPathComponent("Google Meet.app", isDirectory: true)
+        try FileManager.default.createDirectory(at: exact, withIntermediateDirectories: true)
+        #expect(resolvedMatch(exact))
+    }
+
+    @Test
     func parsesCalendarColorHex() {
         #expect(Color(hex: "#FF8000") != nil)
         #expect(Color(hex: "4A90D9") != nil)
