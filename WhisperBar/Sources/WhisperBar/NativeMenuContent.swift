@@ -39,7 +39,8 @@ struct NativeMenuContent: View {
                 detail: self.store.currentDetail,
                 queue: self.store.queue,
                 isReady: self.store.isReady,
-                warning: self.store.warning
+                warning: self.store.warning,
+                audioLevels: self.store.meetingAudioLevels
             )
 
             Divider()
@@ -299,13 +300,28 @@ struct NativeMenuContent: View {
                 }
 
                 Menu("Final Whisper Model") {
+                    Button {
+                        self.store.pipeline.settings.automaticModelSelection = true
+                    } label: {
+                        HStack {
+                            Text("Automatic (KB-Whisper Small for Swedish)")
+                            if self.store.pipeline.settings.automaticModelSelection {
+                                Image(systemName: "checkmark")
+                            }
+                        }
+                    }
+
+                    Divider()
+
                     ForEach(WhisperModel.allCases, id: \.self) { model in
                         Button {
                             self.store.pipeline.settings.modelName = model.rawValue
                         } label: {
                             HStack {
                                 Text(model.displayName)
-                                if self.store.pipeline.settings.modelName == model.rawValue {
+                                if !self.store.pipeline.settings.automaticModelSelection,
+                                   self.store.pipeline.settings.modelName == model.rawValue
+                                {
                                     Image(systemName: "checkmark")
                                 }
                             }
@@ -566,6 +582,7 @@ struct NativeStatusSection: View {
     let queue: [String]
     var isReady: Bool = true
     let warning: String?
+    var audioLevels = MeetingAudioLevels.silent
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -622,6 +639,8 @@ struct NativeStatusSection: View {
             Text("Capturing meeting audio and microphone")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+            MeetingAudioLevelMeters(levels: self.audioLevels)
+                .padding(.top, 4)
 
         case let .transcribing(filename, stage):
             HStack {
@@ -684,6 +703,68 @@ struct NativeStatusSection: View {
         case "cancelled": "Cancelled"
         default: stage.capitalized
         }
+    }
+}
+
+private struct MeetingAudioLevelMeters: View {
+    let levels: MeetingAudioLevels
+
+    var body: some View {
+        VStack(spacing: 5) {
+            AudioLevelMeter(
+                label: "Meeting audio",
+                amplitude: self.levels.systemAmplitude,
+                color: .green
+            )
+            AudioLevelMeter(
+                label: "Microphone",
+                amplitude: self.levels.microphoneAmplitude,
+                color: .blue
+            )
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Live recording levels")
+    }
+}
+
+private struct AudioLevelMeter: View {
+    let label: String
+    let amplitude: Float
+    let color: Color
+
+    private var decibels: Double {
+        20 * log10(max(Double(self.amplitude), 0.000_001))
+    }
+
+    private var normalizedLevel: Double {
+        min(1, max(0, (self.decibels + 60) / 60))
+    }
+
+    private var levelDescription: String {
+        self.normalizedLevel > 0
+            ? "\(Int(self.decibels.rounded())) dB"
+            : "silent"
+    }
+
+    var body: some View {
+        HStack(spacing: 7) {
+            Text(self.label)
+                .font(.caption)
+                .frame(width: 88, alignment: .leading)
+
+            ProgressView(value: self.normalizedLevel)
+                .progressViewStyle(.linear)
+                .tint(self.color)
+                .animation(.linear(duration: 0.08), value: self.normalizedLevel)
+
+            Text(self.levelDescription)
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .frame(width: 43, alignment: .trailing)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(self.label)
+        .accessibilityValue(self.levelDescription)
     }
 }
 

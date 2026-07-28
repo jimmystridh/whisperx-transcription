@@ -16,11 +16,13 @@ final class NativeTranscriptionStore: ObservableObject {
     @Published var isStopping = false
     @Published var historyRevision = 0
     @Published var warning: String?
+    @Published private(set) var meetingAudioLevels = MeetingAudioLevels.silent
     @Published private(set) var automaticMeetingRecordingEnabled: Bool
 
     let pipeline: TranscriptionPipeline
     private(set) var fileWatcher: NativeFileWatcher!
     private(set) var meetingCapture: MeetingCaptureCoordinator!
+    private(set) var meetingRecorder: MeetingAudioRecorder!
     private(set) var liveMeetingTranscriber: LiveMeetingTranscriber!
     let modelManager: ModelManager
     let calendarService: MeetingCalendarService
@@ -73,6 +75,7 @@ final class NativeTranscriptionStore: ObservableObject {
             liveAudioBuffer: liveAudioBuffer,
             liveTranscriber: liveMeetingTranscriber
         )
+        self.meetingRecorder = meetingRecorder
         self.meetingCapture = MeetingCaptureCoordinator(
             detector: MeetingDetector(),
             recorder: meetingRecorder
@@ -164,8 +167,17 @@ final class NativeTranscriptionStore: ObservableObject {
             .map { $0.map(\.lastPathComponent) }
             .assign(to: &self.$queue)
 
-        self.pipeline.$warning
-            .assign(to: &self.$warning)
+        Publishers.CombineLatest(
+            self.pipeline.$warning,
+            self.meetingCapture.$warning
+        )
+        .map { pipelineWarning, meetingWarning in
+            pipelineWarning ?? meetingWarning
+        }
+        .assign(to: &self.$warning)
+
+        self.meetingRecorder.$audioLevels
+            .assign(to: &self.$meetingAudioLevels)
     }
 
     func start() {

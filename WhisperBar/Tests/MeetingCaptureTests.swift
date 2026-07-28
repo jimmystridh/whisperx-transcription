@@ -29,6 +29,17 @@ struct MeetingCaptureTests {
     }
 
     @Test
+    func recognizesActiveGoogleMeetChromeAppWindow() {
+        let meetPWA = Self.window(
+            bundleIdentifier: "com.google.Chrome.app.kjgfgldnnfoeklkmfkjfagphfepbbdan",
+            applicationName: "Google Meet",
+            title: "Meet – 1-1"
+        )
+
+        #expect(MeetingWindowMatcher.meetingSoftware(for: meetPWA) == .googleMeet)
+    }
+
+    @Test
     func ignoresGoogleMeetHomeAndUnrelatedBrowserWindows() {
         let home = Self.window(
             bundleIdentifier: "com.google.Chrome",
@@ -38,9 +49,21 @@ struct MeetingCaptureTests {
             bundleIdentifier: "com.google.Chrome",
             title: "Project planning - Google Drive"
         )
+        let pwaHome = Self.window(
+            bundleIdentifier: "com.google.Chrome.app.kjgfgldnnfoeklkmfkjfagphfepbbdan",
+            applicationName: "Google Meet",
+            title: "Google Meet"
+        )
+        let unrelatedChromeApp = Self.window(
+            bundleIdentifier: "com.google.Chrome.app.fmpnliohjhemenmnlpbfagaolkdacoja",
+            applicationName: "Claude",
+            title: "Meet – project notes"
+        )
 
         #expect(MeetingWindowMatcher.meetingSoftware(for: home) == nil)
         #expect(MeetingWindowMatcher.meetingSoftware(for: unrelated) == nil)
+        #expect(MeetingWindowMatcher.meetingSoftware(for: pwaHome) == nil)
+        #expect(MeetingWindowMatcher.meetingSoftware(for: unrelatedChromeApp) == nil)
     }
 
     @Test
@@ -129,6 +152,33 @@ struct MeetingCaptureTests {
         #expect(recorder.stopCount == 1)
         #expect(deliveredURLs == [recorder.outputURL])
         #expect(coordinator.state == .stopped)
+    }
+
+    @MainActor
+    @Test
+    func coordinatorWarnsWhenRecordingContainsMicrophoneOnly() async {
+        let target = Self.target()
+        let detector = FakeMeetingDetector(target: target)
+        let recorder = FakeMeetingRecorder(
+            captureSummary: MeetingAudioCaptureSummary(
+                capturedSystemAudio: false,
+                capturedMicrophone: true
+            )
+        )
+        var deliveredURLs: [URL] = []
+        let coordinator = MeetingCaptureCoordinator(
+            detector: detector,
+            recorder: recorder,
+            startConfirmationCount: 1,
+            endConfirmationCount: 1
+        ) { deliveredURLs.append($0) }
+
+        await coordinator.scanNow()
+        detector.target = nil
+        await coordinator.scanNow()
+
+        #expect(deliveredURLs == [recorder.outputURL])
+        #expect(coordinator.warning?.contains("microphone audio only") == true)
     }
 
     @MainActor
@@ -278,15 +328,35 @@ struct MeetingCaptureTests {
         #expect(duration >= 0.2)
     }
 
+    @Test
+    func distinguishesAudibleAndSilentSystemAudio() {
+        let format = AVAudioFormat(
+            standardFormatWithSampleRate: 48_000,
+            channels: 2
+        )!
+        let buffer = AVAudioPCMBuffer(
+            pcmFormat: format,
+            frameCapacity: 256
+        )!
+        buffer.frameLength = 256
+
+        #expect(AudioSignalMeter.peakAmplitude(in: buffer) == 0)
+
+        buffer.floatChannelData?[1][120] = 0.25
+
+        #expect(AudioSignalMeter.peakAmplitude(in: buffer) == 0.25)
+    }
+
     private static func window(
         bundleIdentifier: String,
+        applicationName: String = "Test",
         title: String
     ) -> MeetingWindowDescriptor {
         MeetingWindowDescriptor(
             windowID: 1,
             processID: 42,
             bundleIdentifier: bundleIdentifier,
-            applicationName: "Test",
+            applicationName: applicationName,
             title: title,
             isOnScreen: true,
             isActive: true,
@@ -362,10 +432,24 @@ private final class FakeScreenCapturePermission {
 @MainActor
 private final class FakeMeetingRecorder: MeetingAudioRecording {
     let outputURL = URL(fileURLWithPath: "/tmp/fake-meeting.m4a")
+    let captureSummary: MeetingAudioCaptureSummary
     private(set) var isRecording = false
     private(set) var startCount = 0
     private(set) var stopCount = 0
     private(set) var abortCount = 0
+
+    var lastCaptureSummary: MeetingAudioCaptureSummary? {
+        self.stopCount > 0 ? self.captureSummary : nil
+    }
+
+    init(
+        captureSummary: MeetingAudioCaptureSummary = MeetingAudioCaptureSummary(
+            capturedSystemAudio: true,
+            capturedMicrophone: true
+        )
+    ) {
+        self.captureSummary = captureSummary
+    }
 
     func start(target _: MeetingCaptureTarget) async throws {
         self.startCount += 1

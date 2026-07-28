@@ -68,10 +68,13 @@ enum MeetingWindowMatcher {
         let bundleIdentifier = window.bundleIdentifier.lowercased()
         let title = window.title.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalizedTitle = title.lowercased()
+        let isBrowser = self.browserBundleIdentifiers.contains(window.bundleIdentifier)
+        let isGoogleMeetPWA = bundleIdentifier.hasPrefix("com.google.chrome.app.")
+            && window.applicationName.localizedCaseInsensitiveCompare("Google Meet") == .orderedSame
 
         guard !title.isEmpty else { return nil }
 
-        if self.browserBundleIdentifiers.contains(window.bundleIdentifier),
+        if (isBrowser || isGoogleMeetPWA),
            self.isGoogleMeetCallTitle(normalizedTitle)
         {
             return .googleMeet
@@ -101,7 +104,7 @@ enum MeetingWindowMatcher {
             return .slackHuddle
         }
 
-        if self.browserBundleIdentifiers.contains(window.bundleIdentifier),
+        if isBrowser,
            normalizedTitle.contains("microsoft teams"),
            self.containsAny(normalizedTitle, ["meeting", "call"])
         {

@@ -12,6 +12,7 @@ protocol MeetingDetecting: AnyObject {
 @MainActor
 protocol MeetingAudioRecording: AnyObject {
     var isRecording: Bool { get }
+    var lastCaptureSummary: MeetingAudioCaptureSummary? { get }
     func start(target: MeetingCaptureTarget) async throws
     func stop() async throws -> URL
     func abort() async
@@ -101,6 +102,7 @@ enum MeetingCaptureState: Equatable, Sendable {
 @MainActor
 final class MeetingCaptureCoordinator: ObservableObject {
     @Published private(set) var state: MeetingCaptureState = .stopped
+    @Published private(set) var warning: String?
 
     private let detector: any MeetingDetecting
     private let recorder: any MeetingAudioRecording
@@ -310,6 +312,7 @@ final class MeetingCaptureCoordinator: ObservableObject {
     }
 
     private func startRecording(target: MeetingCaptureTarget) async {
+        self.warning = nil
         self.state = .starting(target)
         self.logger.info("Detected \(target.displayName, privacy: .public); starting audio capture")
         do {
@@ -333,6 +336,14 @@ final class MeetingCaptureCoordinator: ObservableObject {
 
         do {
             let recordingURL = try await self.recorder.stop()
+            if let summary = self.recorder.lastCaptureSummary,
+               !summary.hasUsableSystemAudio
+            {
+                self.warning = "No meeting audio was captured. The recording contains microphone audio only."
+                self.logger.error(
+                    "Meeting recording contains microphone audio only; no usable system audio was captured"
+                )
+            }
             if deliverRecording {
                 self.onRecordingReady(recordingURL)
             }

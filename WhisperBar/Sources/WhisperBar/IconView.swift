@@ -44,9 +44,6 @@ struct IconView: View {
                 }
             }
 
-            Text("WB")
-                .font(.caption2.weight(.semibold))
-
             if case .transcribing = self.status, self.showProgress {
                 Text("\(Int(self.progress))%")
                     .font(.caption2)

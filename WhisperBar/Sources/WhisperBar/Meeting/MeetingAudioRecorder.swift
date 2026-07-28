@@ -1,28 +1,77 @@
+import Accelerate
 @preconcurrency import AVFoundation
+import Combine
 @preconcurrency import ScreenCaptureKit
 import CoreMedia
 import Foundation
+import OSLog
 
 struct CapturedMeetingAudioPart {
+    static let audibleAmplitudeThreshold: Float = 0.0001
+
     let url: URL
     let presentationTime: CMTime?
+    let peakAmplitude: Float?
+
+    init(
+        url: URL,
+        presentationTime: CMTime?,
+        peakAmplitude: Float? = nil
+    ) {
+        self.url = url
+        self.presentationTime = presentationTime
+        self.peakAmplitude = peakAmplitude
+    }
+
+    var hasAudibleAudio: Bool {
+        self.peakAmplitude.map { $0 >= Self.audibleAmplitudeThreshold } ?? true
+    }
 }
 
 struct MeetingAudioCaptureSummary: Equatable, Sendable {
     let capturedSystemAudio: Bool
     let capturedMicrophone: Bool
+    let systemAudioWasAudible: Bool
+
+    init(
+        capturedSystemAudio: Bool,
+        capturedMicrophone: Bool,
+        systemAudioWasAudible: Bool? = nil
+    ) {
+        self.capturedSystemAudio = capturedSystemAudio
+        self.capturedMicrophone = capturedMicrophone
+        self.systemAudioWasAudible = systemAudioWasAudible ?? capturedSystemAudio
+    }
+
+    var hasUsableSystemAudio: Bool {
+        self.capturedSystemAudio && self.systemAudioWasAudible
+    }
+}
+
+struct MeetingAudioLevels: Equatable, Sendable {
+    static let silent = MeetingAudioLevels(
+        systemAmplitude: 0,
+        microphoneAmplitude: 0
+    )
+
+    let systemAmplitude: Float
+    let microphoneAmplitude: Float
 }
 
 @MainActor
-final class MeetingAudioRecorder {
+final class MeetingAudioRecorder: ObservableObject {
+    @Published private(set) var audioLevels = MeetingAudioLevels.silent
+
     private let paths: AppPaths
     private let liveAudioBuffer: LiveMeetingAudioBuffer?
     private let liveTranscriber: LiveMeetingTranscriber?
     private let captureQueue = DispatchQueue(label: "com.whisperx.whisperbar.meeting-audio")
+    private let logger = Logger(subsystem: "com.whisperx.whisperbar", category: "meeting-audio")
 
     private var stream: SCStream?
     private var streamOutput: MeetingAudioStreamOutput?
     private var fallbackMicrophone: FallbackMicrophoneRecorder?
+    private var levelReporter: MeetingAudioLevelReporter?
     private var sessionDirectory: URL?
     private(set) var currentTarget: MeetingCaptureTarget?
     private(set) var startedAt: Date?
@@ -47,6 +96,7 @@ final class MeetingAudioRecorder {
         guard !self.isRecording else { throw MeetingRecordingError.alreadyRecording }
         self.lastCaptureSummary = nil
         self.lastLiveDraftHandoff = nil
+        self.audioLevels = .silent
         guard await Self.requestMicrophoneAccess() else {
             throw MeetingRecordingError.microphonePermissionDenied
         }
@@ -59,11 +109,16 @@ final class MeetingAudioRecorder {
         let systemAudioURL = sessionDirectory.appendingPathComponent("system.caf")
         let microphoneURL = sessionDirectory.appendingPathComponent("microphone.caf")
         let fallbackMicrophoneURL = sessionDirectory.appendingPathComponent("microphone-fallback.caf")
+        let levelReporter = MeetingAudioLevelReporter { [weak self] levels in
+            guard self?.isRecording == true else { return }
+            self?.audioLevels = levels
+        }
         let streamOutput = MeetingAudioStreamOutput(
             queue: self.captureQueue,
             systemAudioURL: systemAudioURL,
             microphoneURL: microphoneURL,
-            liveAudioBuffer: self.liveAudioBuffer
+            liveAudioBuffer: self.liveAudioBuffer,
+            levelReporter: levelReporter
         )
 
         let configuration = SCStreamConfiguration()
@@ -82,7 +137,7 @@ final class MeetingAudioRecorder {
 
         let filter = SCContentFilter(
             display: resolved.display,
-            including: [resolved.application],
+            excludingApplications: [],
             exceptingWindows: []
         )
         let stream = SCStream(filter: filter, configuration: configuration, delegate: streamOutput)
@@ -106,13 +161,15 @@ final class MeetingAudioRecorder {
             self.liveTranscriber?.startSession(target: target, startedAt: startedAt)
             let fallbackMicrophone = FallbackMicrophoneRecorder(
                 url: fallbackMicrophoneURL,
-                liveAudioBuffer: self.liveAudioBuffer
+                liveAudioBuffer: self.liveAudioBuffer,
+                levelReporter: levelReporter
             )
             try fallbackMicrophone.start()
             self.fallbackMicrophone = fallbackMicrophone
 
             self.stream = stream
             self.streamOutput = streamOutput
+            self.levelReporter = levelReporter
             self.sessionDirectory = sessionDirectory
             self.currentTarget = target
             self.startedAt = startedAt
@@ -123,6 +180,9 @@ final class MeetingAudioRecorder {
             self.fallbackMicrophone = nil
             self.stream = nil
             self.streamOutput = nil
+            self.levelReporter?.stop()
+            self.levelReporter = nil
+            self.audioLevels = .silent
             self.sessionDirectory = nil
             self.currentTarget = nil
             self.startedAt = nil
@@ -154,13 +214,27 @@ final class MeetingAudioRecorder {
         let streamedParts = streamOutput.finish()
         let microphonePart = streamedParts.microphone ?? fallbackPart
         let parts = [streamedParts.systemAudio, microphonePart].compactMap { $0 }
-        self.lastCaptureSummary = MeetingAudioCaptureSummary(
+        let captureSummary = MeetingAudioCaptureSummary(
             capturedSystemAudio: streamedParts.systemAudio != nil,
-            capturedMicrophone: microphonePart != nil
+            capturedMicrophone: microphonePart != nil,
+            systemAudioWasAudible: streamedParts.systemAudio?.hasAudibleAudio == true
+        )
+        self.lastCaptureSummary = captureSummary
+        let systemPeak = streamedParts.systemAudio?.peakAmplitude ?? 0
+        self.logger.info(
+            """
+            Capture finished: system frames=\(captureSummary.capturedSystemAudio), \
+            system audible=\(captureSummary.systemAudioWasAudible), \
+            system peak=\(String(systemPeak), privacy: .public), \
+            microphone=\(captureSummary.capturedMicrophone)
+            """
         )
 
         self.stream = nil
         self.streamOutput = nil
+        self.levelReporter?.stop()
+        self.levelReporter = nil
+        self.audioLevels = .silent
         self.sessionDirectory = nil
         self.currentTarget = nil
         self.startedAt = nil
@@ -205,6 +279,9 @@ final class MeetingAudioRecorder {
 
         self.stream = nil
         self.streamOutput = nil
+        self.levelReporter?.stop()
+        self.levelReporter = nil
+        self.audioLevels = .silent
         self.sessionDirectory = nil
         self.currentTarget = nil
         self.startedAt = nil
@@ -221,9 +298,7 @@ final class MeetingAudioRecorder {
             true,
             onScreenWindowsOnly: false
         )
-        guard let window = content.windows.first(where: { $0.windowID == target.windowID }),
-              let application = content.applications.first(where: { $0.processID == target.processID })
-        else {
+        guard let window = content.windows.first(where: { $0.windowID == target.windowID }) else {
             throw MeetingRecordingError.meetingWindowDisappeared
         }
 
@@ -231,7 +306,7 @@ final class MeetingAudioRecorder {
             Self.intersectionArea(window.frame, lhs.frame) < Self.intersectionArea(window.frame, rhs.frame)
         }
         guard let display else { throw MeetingRecordingError.noDisplay }
-        return ResolvedMeetingTarget(application: application, display: display)
+        return ResolvedMeetingTarget(display: display)
     }
 
     private static func intersectionArea(_ lhs: CGRect, _ rhs: CGRect) -> CGFloat {
@@ -262,15 +337,15 @@ final class MeetingAudioRecorder {
 }
 
 private struct ResolvedMeetingTarget {
-    let application: SCRunningApplication
     let display: SCDisplay
 }
 
-final class MeetingAudioStreamOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
+private final class MeetingAudioStreamOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     private let queue: DispatchQueue
     private let systemWriter: CapturedAudioFileWriter
     private let microphoneWriter: CapturedAudioFileWriter
     private let liveAudioBuffer: LiveMeetingAudioBuffer?
+    private let levelReporter: MeetingAudioLevelReporter
     private let errorLock = NSLock()
     private var storedError: Error?
 
@@ -282,12 +357,14 @@ final class MeetingAudioStreamOutput: NSObject, SCStreamOutput, SCStreamDelegate
         queue: DispatchQueue,
         systemAudioURL: URL,
         microphoneURL: URL,
-        liveAudioBuffer: LiveMeetingAudioBuffer? = nil
+        liveAudioBuffer: LiveMeetingAudioBuffer? = nil,
+        levelReporter: MeetingAudioLevelReporter
     ) {
         self.queue = queue
         self.systemWriter = CapturedAudioFileWriter(url: systemAudioURL)
         self.microphoneWriter = CapturedAudioFileWriter(url: microphoneURL)
         self.liveAudioBuffer = liveAudioBuffer
+        self.levelReporter = levelReporter
     }
 
     func stream(
@@ -301,10 +378,13 @@ final class MeetingAudioStreamOutput: NSObject, SCStreamOutput, SCStreamDelegate
             switch type {
             case .audio:
                 if let buffer = try self.systemWriter.append(sampleBuffer) {
+                    self.levelReporter.record(buffer, source: .system)
                     self.liveAudioBuffer?.append(buffer, source: .system)
                 }
             case .microphone:
-                _ = try self.microphoneWriter.append(sampleBuffer)
+                if let buffer = try self.microphoneWriter.append(sampleBuffer) {
+                    self.levelReporter.record(buffer, source: .microphone)
+                }
             case .screen:
                 break
             @unknown default:
@@ -342,6 +422,7 @@ private final class CapturedAudioFileWriter {
     private var file: AVAudioFile?
     private var firstPresentationTime: CMTime?
     private var frameCount: AVAudioFramePosition = 0
+    private var peakAmplitude: Float = 0
 
     init(url: URL) {
         self.url = url
@@ -388,6 +469,9 @@ private final class CapturedAudioFileWriter {
 
         try self.file?.write(from: buffer)
         self.frameCount += AVAudioFramePosition(sampleCount)
+        if let bufferPeak = AudioSignalMeter.peakAmplitude(in: buffer) {
+            self.peakAmplitude = max(self.peakAmplitude, bufferPeak)
+        }
         return buffer
     }
 
@@ -396,8 +480,117 @@ private final class CapturedAudioFileWriter {
         guard self.frameCount > 0 else { return nil }
         return CapturedMeetingAudioPart(
             url: self.url,
-            presentationTime: self.firstPresentationTime
+            presentationTime: self.firstPresentationTime,
+            peakAmplitude: self.peakAmplitude
         )
+    }
+}
+
+enum AudioSignalMeter {
+    static func peakAmplitude(in buffer: AVAudioPCMBuffer) -> Float? {
+        guard buffer.frameLength > 0,
+              buffer.format.commonFormat == .pcmFormatFloat32,
+              let channels = buffer.floatChannelData
+        else {
+            return nil
+        }
+
+        let channelCount = Int(buffer.format.channelCount)
+        guard channelCount > 0 else { return nil }
+
+        var peak: Float = 0
+        if buffer.format.isInterleaved {
+            vDSP_maxmgv(
+                channels[0],
+                1,
+                &peak,
+                vDSP_Length(Int(buffer.frameLength) * channelCount)
+            )
+            return peak
+        }
+
+        for channel in 0 ..< channelCount {
+            var channelPeak: Float = 0
+            vDSP_maxmgv(
+                channels[channel],
+                1,
+                &channelPeak,
+                vDSP_Length(buffer.frameLength)
+            )
+            peak = max(peak, channelPeak)
+        }
+        return peak
+    }
+}
+
+private enum MeetingAudioLevelSource {
+    case system
+    case microphone
+}
+
+private final class MeetingAudioLevelReporter: @unchecked Sendable {
+    private struct State {
+        var isActive = true
+        var pendingSystemAmplitude: Float = 0
+        var pendingMicrophoneAmplitude: Float = 0
+        var lastPublishedAt: ContinuousClock.Instant?
+    }
+
+    private let lock = NSLock()
+    private let clock = ContinuousClock()
+    private let publishInterval = Duration.milliseconds(100)
+    private let onUpdate: @MainActor @Sendable (MeetingAudioLevels) -> Void
+    private var state = State()
+
+    init(onUpdate: @escaping @MainActor @Sendable (MeetingAudioLevels) -> Void) {
+        self.onUpdate = onUpdate
+    }
+
+    func record(_ buffer: AVAudioPCMBuffer, source: MeetingAudioLevelSource) {
+        guard let peak = AudioSignalMeter.peakAmplitude(in: buffer) else { return }
+        let now = self.clock.now
+        let levels = self.lock.withLock { () -> MeetingAudioLevels? in
+            guard self.state.isActive else { return nil }
+
+            switch source {
+            case .system:
+                self.state.pendingSystemAmplitude = max(
+                    self.state.pendingSystemAmplitude,
+                    peak
+                )
+            case .microphone:
+                self.state.pendingMicrophoneAmplitude = max(
+                    self.state.pendingMicrophoneAmplitude,
+                    peak
+                )
+            }
+
+            if let lastPublishedAt = self.state.lastPublishedAt,
+               now - lastPublishedAt < self.publishInterval
+            {
+                return nil
+            }
+
+            let levels = MeetingAudioLevels(
+                systemAmplitude: self.state.pendingSystemAmplitude,
+                microphoneAmplitude: self.state.pendingMicrophoneAmplitude
+            )
+            self.state.pendingSystemAmplitude = 0
+            self.state.pendingMicrophoneAmplitude = 0
+            self.state.lastPublishedAt = now
+            return levels
+        }
+
+        guard let levels else { return }
+        Task { @MainActor [onUpdate] in
+            onUpdate(levels)
+        }
+    }
+
+    func stop() {
+        self.lock.withLock {
+            self.state.isActive = false
+        }
     }
 }
 
@@ -408,6 +601,7 @@ private final class FallbackMicrophoneRecorder: @unchecked Sendable {
     private var file: AVAudioFile?
     private var wroteFrames = false
     private let liveAudioBuffer: LiveMeetingAudioBuffer?
+    private let levelReporter: MeetingAudioLevelReporter
 
     var capturedPart: CapturedMeetingAudioPart? {
         self.lock.withLock {
@@ -416,9 +610,14 @@ private final class FallbackMicrophoneRecorder: @unchecked Sendable {
         }
     }
 
-    init(url: URL, liveAudioBuffer: LiveMeetingAudioBuffer? = nil) {
+    init(
+        url: URL,
+        liveAudioBuffer: LiveMeetingAudioBuffer? = nil,
+        levelReporter: MeetingAudioLevelReporter
+    ) {
         self.url = url
         self.liveAudioBuffer = liveAudioBuffer
+        self.levelReporter = levelReporter
     }
 
     func start() throws {
@@ -433,6 +632,7 @@ private final class FallbackMicrophoneRecorder: @unchecked Sendable {
 
         input.installTap(onBus: 0, bufferSize: 4096, format: format) { [weak self] buffer, _ in
             guard let self else { return }
+            self.levelReporter.record(buffer, source: .microphone)
             self.liveAudioBuffer?.append(buffer, source: .microphone)
             self.lock.withLock {
                 do {
