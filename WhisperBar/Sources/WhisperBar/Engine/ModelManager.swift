@@ -8,6 +8,10 @@ enum WhisperModel: String, CaseIterable, Codable, Sendable {
     case medium = "openai_whisper-medium"
     case largeV3 = "openai_whisper-large-v3-v20240930_626MB"
     case largeV3Turbo = "openai_whisper-large-v3-v20240930_turbo_632MB"
+    case kbBase = "KBLab/kb-whisper-base"
+    case kbSmall = "KBLab/kb-whisper-small"
+    case kbMedium = "KBLab/kb-whisper-medium"
+    case kbLarge = "KBLab/kb-whisper-large"
 
     var displayName: String {
         switch self {
@@ -17,11 +21,59 @@ enum WhisperModel: String, CaseIterable, Codable, Sendable {
         case .medium: "Medium"
         case .largeV3: "Large v3 (Best Accuracy)"
         case .largeV3Turbo: "Large v3 Turbo (Recommended)"
+        case .kbBase: "KB-Whisper Base (Swedish)"
+        case .kbSmall: "KB-Whisper Small (Swedish Default)"
+        case .kbMedium: "KB-Whisper Medium (Swedish)"
+        case .kbLarge: "KB-Whisper Large (Best Swedish Accuracy)"
         }
     }
 
     var isRecommended: Bool {
         self == .largeV3Turbo
+    }
+
+    var downloadRepository: String {
+        self.isKBWhisper
+            ? "mickekringai/kb-whisper-coreml"
+            : "argmaxinc/whisperkit-coreml"
+    }
+
+    var downloadVariant: String {
+        switch self {
+        case .kbBase: "base"
+        case .kbSmall: "small"
+        case .kbMedium: "medium"
+        case .kbLarge: "large"
+        default: self.rawValue
+        }
+    }
+
+    var isKBWhisper: Bool {
+        switch self {
+        case .kbBase, .kbSmall, .kbMedium, .kbLarge: true
+        default: false
+        }
+    }
+}
+
+enum TranscriptionModelSelection {
+    static let defaultSwedishModel = WhisperModel.kbSmall
+
+    static func finalModelName(
+        configuredModelName: String,
+        usesAutomaticSelection: Bool,
+        languageCode: String?
+    ) -> String {
+        guard usesAutomaticSelection,
+              languageCode?
+              .lowercased()
+              .split(separator: "-", maxSplits: 1)
+              .first == "sv"
+        else {
+            return configuredModelName
+        }
+
+        return self.defaultSwedishModel.rawValue
     }
 }
 
@@ -59,7 +111,7 @@ final class ModelManager: ObservableObject {
         let modelRepository = self.paths.whisperModels
             .appendingPathComponent("models/argmaxinc/whisperkit-coreml", isDirectory: true)
 
-        self.downloadedModels = (try? FileManager.default.contentsOfDirectory(
+        var downloadedModels = (try? FileManager.default.contentsOfDirectory(
             at: modelRepository,
             includingPropertiesForKeys: [.isDirectoryKey],
             options: [.skipsHiddenFiles]
@@ -67,6 +119,12 @@ final class ModelManager: ObservableObject {
             .filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
             .map(\.lastPathComponent)
             .sorted() ?? []
+
+        downloadedModels.append(contentsOf: WhisperModel.allCases
+            .filter(\.isKBWhisper)
+            .filter { self.modelPath(for: $0.rawValue) != nil }
+            .map(\.rawValue))
+        self.downloadedModels = Array(Set(downloadedModels)).sorted()
     }
 
     func downloadModel(
@@ -82,9 +140,11 @@ final class ModelManager: ObservableObject {
         }
 
         do {
+            let model = WhisperModel(rawValue: modelName)
             _ = try await WhisperKit.download(
-                variant: modelName,
-                downloadBase: self.paths.whisperModels
+                variant: model?.downloadVariant ?? modelName,
+                downloadBase: self.paths.whisperModels,
+                from: model?.downloadRepository ?? "argmaxinc/whisperkit-coreml"
             ) { progress in
                 let fraction = progress.fractionCompleted
                 Task { @MainActor [weak self] in
@@ -113,9 +173,13 @@ final class ModelManager: ObservableObject {
     }
 
     func modelPath(for modelName: String) -> String? {
+        let model = WhisperModel(rawValue: modelName)
+        let repository = model?.downloadRepository ?? "argmaxinc/whisperkit-coreml"
+        let variant = model?.downloadVariant ?? modelName
         let repositoryPath = self.paths.whisperModels
-            .appendingPathComponent("models/argmaxinc/whisperkit-coreml", isDirectory: true)
-            .appendingPathComponent(modelName, isDirectory: true)
+            .appendingPathComponent("models", isDirectory: true)
+            .appendingPathComponent(repository, isDirectory: true)
+            .appendingPathComponent(variant, isDirectory: true)
         if FileManager.default.fileExists(atPath: repositoryPath.path) {
             return repositoryPath.path
         }

@@ -113,8 +113,10 @@ struct ModelTests {
         #expect(decoded.outputFormats == [.txt, .srt, .json])
         #expect(decoded.enableFastDraft)
         #expect(decoded.draftModelName == WhisperModel.base.rawValue)
+        #expect(decoded.automaticModelSelection)
         #expect(PipelineSettings().outputFormats == Set(OutputFormat.allCases))
         #expect(PipelineSettings().enableFastDraft)
+        #expect(PipelineSettings().automaticModelSelection)
     }
 
     @Test
@@ -135,6 +137,73 @@ struct ModelTests {
 
         #expect(settings.enableFastDraft)
         #expect(settings.draftModelName == WhisperModel.base.rawValue)
+        #expect(settings.automaticModelSelection)
+    }
+
+    @Test
+    func selectingAnExplicitFinalModelDisablesAutomaticSelection() {
+        var settings = PipelineSettings()
+
+        settings.modelName = WhisperModel.medium.rawValue
+
+        #expect(!settings.automaticModelSelection)
+        #expect(settings.modelName == WhisperModel.medium.rawValue)
+    }
+
+    @Test
+    func automaticModelSelectionUsesKBWhisperOnlyForSwedish() {
+        #expect(
+            TranscriptionModelSelection.finalModelName(
+                configuredModelName: WhisperModel.largeV3Turbo.rawValue,
+                usesAutomaticSelection: true,
+                languageCode: "sv"
+            ) == WhisperModel.kbSmall.rawValue
+        )
+        #expect(
+            TranscriptionModelSelection.finalModelName(
+                configuredModelName: WhisperModel.largeV3Turbo.rawValue,
+                usesAutomaticSelection: true,
+                languageCode: "sv-SE"
+            ) == WhisperModel.kbSmall.rawValue
+        )
+        #expect(
+            TranscriptionModelSelection.finalModelName(
+                configuredModelName: WhisperModel.largeV3Turbo.rawValue,
+                usesAutomaticSelection: true,
+                languageCode: "en"
+            ) == WhisperModel.largeV3Turbo.rawValue
+        )
+        #expect(
+            TranscriptionModelSelection.finalModelName(
+                configuredModelName: WhisperModel.largeV3Turbo.rawValue,
+                usesAutomaticSelection: false,
+                languageCode: "sv"
+            ) == WhisperModel.largeV3Turbo.rawValue
+        )
+    }
+
+    @MainActor
+    @Test
+    func modelManagerFindsKBWhisperInItsCustomRepositoryCache() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = AppPaths(
+            projectRoot: root,
+            appSupport: root.appendingPathComponent("support", isDirectory: true),
+            stateDirectory: root.appendingPathComponent("state", isDirectory: true)
+        )
+        let expectedPath = paths.whisperModels
+            .appendingPathComponent("models/mickekringai/kb-whisper-coreml/small")
+        try FileManager.default.createDirectory(
+            at: expectedPath,
+            withIntermediateDirectories: true
+        )
+
+        let manager = ModelManager(paths: paths)
+
+        #expect(manager.modelPath(for: WhisperModel.kbSmall.rawValue) == expectedPath.path)
+        #expect(manager.downloadedModels.contains(WhisperModel.kbSmall.rawValue))
     }
 
     @Test

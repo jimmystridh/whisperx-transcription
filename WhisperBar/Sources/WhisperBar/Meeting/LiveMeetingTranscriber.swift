@@ -245,6 +245,22 @@ struct LiveDraftHandoff: Sendable {
     let historyID: String
     let baseName: String
     let transcriptPath: URL
+    let language: String?
+    let languageConfidence: Double?
+
+    init(
+        historyID: String,
+        baseName: String,
+        transcriptPath: URL,
+        language: String? = nil,
+        languageConfidence: Double? = nil
+    ) {
+        self.historyID = historyID
+        self.baseName = baseName
+        self.transcriptPath = transcriptPath
+        self.language = language
+        self.languageConfidence = languageConfidence
+    }
 }
 
 @MainActor
@@ -272,6 +288,7 @@ final class LiveMeetingTranscriber: ObservableObject {
         var processedSamples = 0
         var segments: [AppTranscriptionSegment] = []
         var detectedLanguage: String?
+        var languageObservations: [LanguageDetectionObservation] = []
         var languageConfidence = 0.0
         var isFinishing = false
     }
@@ -371,12 +388,15 @@ final class LiveMeetingTranscriber: ObservableObject {
         await self.processingTask?.value
         self.processingTask = nil
         await self.engine.unloadModel()
+        let completedSession = self.session ?? session
 
         let handoff = self.draftURL.map {
             LiveDraftHandoff(
-                historyID: session.historyID,
-                baseName: session.baseName,
-                transcriptPath: $0
+                historyID: completedSession.historyID,
+                baseName: completedSession.baseName,
+                transcriptPath: $0,
+                language: completedSession.detectedLanguage,
+                languageConfidence: completedSession.languageConfidence
             )
         }
         self.session = nil
@@ -519,8 +539,24 @@ final class LiveMeetingTranscriber: ObservableObject {
         }
         latest.segments.append(contentsOf: adjusted)
         latest.processedSamples = endSample
-        latest.detectedLanguage = output.result.language
-        latest.languageConfidence = max(latest.languageConfidence, output.result.languageConfidence)
+        if latest.language == .automatic, latest.detectedLanguage == nil {
+            latest.languageObservations.append(LanguageDetectionObservation(
+                language: output.result.language,
+                confidence: output.result.languageConfidence,
+                probabilities: [output.result.language: output.result.languageConfidence]
+            ))
+            if let decision = LanguageDetectionStrategy.decide(
+                from: latest.languageObservations
+            ) {
+                latest.languageConfidence = decision.confidence
+                if latest.languageObservations.count >= 3 {
+                    latest.detectedLanguage = decision.language
+                }
+            }
+        } else if latest.language != .automatic {
+            latest.detectedLanguage = output.result.language
+            latest.languageConfidence = output.result.languageConfidence
+        }
         self.session = latest
         self.audioBuffer.discard(before: max(0, endSample - self.overlapSampleCount))
 
@@ -531,9 +567,15 @@ final class LiveMeetingTranscriber: ObservableObject {
     }
 
     private func publish(_ session: Session) throws {
+        let currentDetection = LanguageDetectionStrategy.decide(
+            from: session.languageObservations
+        )
         let result = AppTranscriptionResult(
             segments: session.segments,
-            language: session.detectedLanguage ?? session.language.languageCode ?? "",
+            language: session.language.languageCode
+                ?? session.detectedLanguage
+                ?? currentDetection?.language
+                ?? "",
             languageConfidence: session.languageConfidence,
             audioDuration: Double(session.processedSamples) / Double(LiveMeetingAudioBuffer.sampleRate),
             processingTime: Date().timeIntervalSince(session.startedAt),

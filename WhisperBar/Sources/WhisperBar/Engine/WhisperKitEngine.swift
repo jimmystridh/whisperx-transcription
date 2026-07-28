@@ -105,6 +105,13 @@ protocol LiveDraftTranscriptionEngine: NativeTranscriptionEngine {
     ) async throws -> EngineTranscriptionOutput
 }
 
+protocol NativeLanguageDetectionEngine: NativeTranscriptionEngine {
+    func detectLanguage(
+        audioURL: URL,
+        onProgress: (@Sendable (EngineProgress) -> Void)?
+    ) async throws -> LanguageDetectionDecision
+}
+
 enum TranscriptionLanguage: String, CaseIterable, Codable, Sendable {
     case automatic
     case swedish = "sv"
@@ -196,9 +203,11 @@ actor WhisperKitEngine {
 
         let modelPath = await self.modelManager.modelPath(for: modelName)
         let downloadBase = await self.modelManager.whisperKitBaseDirectory
+        let model = WhisperModel(rawValue: modelName)
         let config = WhisperKitConfig(
-            model: modelName,
+            model: model?.downloadVariant ?? modelName,
             downloadBase: modelPath == nil ? downloadBase : nil,
+            modelRepo: model?.downloadRepository,
             modelFolder: modelPath,
             computeOptions: computeDevice.modelComputeOptions,
             verbose: false,
@@ -261,6 +270,25 @@ actor WhisperKitEngine {
         )
     }
 
+    func detectLanguage(
+        audioURL: URL,
+        onProgress: (@Sendable (EngineProgress) -> Void)? = nil
+    ) async throws -> LanguageDetectionDecision {
+        guard self.whisperKit != nil else {
+            throw WhisperKitEngineError.modelNotLoaded
+        }
+
+        let audioSamples = try AudioProcessor.loadAudioAsFloatArray(fromPath: audioURL.path)
+        try Task.checkCancellation()
+        guard !audioSamples.isEmpty else {
+            throw WhisperKitEngineError.emptyAudio
+        }
+        return try await self.detectLanguage(
+            audioSamples: audioSamples,
+            onProgress: onProgress
+        )
+    }
+
     private func transcribe(
         audioSamples: [Float],
         language: String?,
@@ -284,15 +312,17 @@ actor WhisperKitEngine {
             detectedLanguage = language
             languageConfidence = 1
         } else {
-            onProgress?(EngineProgress(stage: .detecting, percent: 17, detail: "Detecting language"))
-            let detection = try await whisperKit.detectLangauge(audioArray: audioSamples)
-            try Task.checkCancellation()
+            let detection = try await self.detectLanguage(
+                audioSamples: audioSamples,
+                onProgress: onProgress
+            )
             detectedLanguage = detection.language
-            languageConfidence = min(1, max(0, exp(Double(detection.langProbs[detection.language] ?? 0))))
+            languageConfidence = detection.confidence
             onProgress?(EngineProgress(
                 stage: .detecting,
                 percent: 20,
-                detail: "Detected \(detectedLanguage.uppercased())"
+                detail: "Detected \(detectedLanguage.uppercased()) "
+                    + "(\(detection.winningVotes)/\(detection.sampleCount) samples)"
             ))
         }
 
@@ -351,6 +381,46 @@ actor WhisperKitEngine {
         )
     }
 
+    private func detectLanguage(
+        audioSamples: [Float],
+        onProgress: (@Sendable (EngineProgress) -> Void)?
+    ) async throws -> LanguageDetectionDecision {
+        guard let whisperKit = self.whisperKit else {
+            throw WhisperKitEngineError.modelNotLoaded
+        }
+
+        let ranges = LanguageDetectionStrategy.sampleRanges(
+            sampleCount: audioSamples.count,
+            sampleRate: WhisperKit.sampleRate
+        )
+        var observations: [LanguageDetectionObservation] = []
+
+        for (index, range) in ranges.enumerated() {
+            onProgress?(EngineProgress(
+                stage: .detecting,
+                percent: 17 + 3 * Double(index) / Double(max(1, ranges.count)),
+                detail: "Detecting language sample \(index + 1) of \(ranges.count)"
+            ))
+            let detection = try await whisperKit.detectLangauge(
+                audioArray: Array(audioSamples[range])
+            )
+            try Task.checkCancellation()
+            let probabilities = detection.langProbs.mapValues {
+                min(1, max(0, exp(Double($0))))
+            }
+            observations.append(LanguageDetectionObservation(
+                language: detection.language,
+                confidence: probabilities[detection.language] ?? 0,
+                probabilities: probabilities
+            ))
+        }
+
+        guard let decision = LanguageDetectionStrategy.decide(from: observations) else {
+            throw WhisperKitEngineError.emptyAudio
+        }
+        return decision
+    }
+
     func unloadModel() async {
         await self.whisperKit?.unloadModels()
         self.whisperKit = nil
@@ -387,7 +457,7 @@ actor WhisperKitEngine {
     }
 }
 
-extension WhisperKitEngine: LiveDraftTranscriptionEngine {}
+extension WhisperKitEngine: LiveDraftTranscriptionEngine, NativeLanguageDetectionEngine {}
 
 enum WhisperKitEngineError: LocalizedError {
     case modelNotLoaded

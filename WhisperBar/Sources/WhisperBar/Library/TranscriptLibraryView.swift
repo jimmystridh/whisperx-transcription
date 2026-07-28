@@ -10,9 +10,11 @@ final class TranscriptLibrarySelection: ObservableObject {
 struct TranscriptLibraryView: View {
     @ObservedObject var historyStore: HistoryStore
     @ObservedObject var selection: TranscriptLibrarySelection
+    @ObservedObject var pipeline: TranscriptionPipeline
 
     @State private var searchQuery = ""
     @State private var filter: TranscriptLibraryFilter = .all
+    @State private var transcriptToReprocess: Transcript?
     @FocusState private var isSearchFocused: Bool
 
     private var filteredTranscripts: [Transcript] {
@@ -38,8 +40,11 @@ struct TranscriptLibraryView: View {
                 .navigationSplitViewColumnWidth(min: 270, ideal: 310, max: 400)
         } detail: {
             if let transcript = self.selectedTranscript {
-                TranscriptDetailView(transcript: transcript)
-                    .id(transcript.id)
+                TranscriptDetailView(
+                    transcript: transcript,
+                    onReprocess: { self.transcriptToReprocess = $0 }
+                )
+                .id(self.detailIdentity(for: transcript))
             } else {
                 ContentUnavailableView(
                     "Select a Transcript",
@@ -57,6 +62,19 @@ struct TranscriptLibraryView: View {
         .onAppear {
             if self.selection.selectedID == nil {
                 self.selection.selectedID = self.filteredTranscripts.first?.id
+            }
+        }
+        .sheet(item: self.$transcriptToReprocess) { transcript in
+            TranscriptReprocessingView(
+                transcript: transcript,
+                defaultModel: self.defaultModel(for: transcript),
+                defaultLanguage: self.defaultLanguage(for: transcript)
+            ) { model, language in
+                try self.pipeline.reprocess(
+                    transcript,
+                    model: model,
+                    language: language
+                )
             }
         }
     }
@@ -157,6 +175,10 @@ struct TranscriptLibraryView: View {
 
     @ViewBuilder
     private func contextMenu(for transcript: Transcript) -> some View {
+        Button("Reprocess…") {
+            self.transcriptToReprocess = transcript
+        }
+        Divider()
         Button("Open Meeting Note") {
             TranscriptPreviewWindowManager.shared.open(transcript: transcript)
         }
@@ -169,6 +191,37 @@ struct TranscriptLibraryView: View {
             let url = URL(fileURLWithPath: transcript.transcriptPath)
             NSWorkspace.shared.activateFileViewerSelecting([url])
         }
+    }
+
+    private func defaultModel(for transcript: Transcript) -> WhisperModel {
+        let previousModel = transcript.modelName.flatMap(WhisperModel.init(rawValue:))
+        if let previousModel, previousModel.isKBWhisper {
+            return previousModel
+        }
+
+        if self.pipeline.settings.automaticModelSelection,
+           transcript.language.lowercased() == TranscriptionLanguage.swedish.rawValue
+        {
+            return TranscriptionModelSelection.defaultSwedishModel
+        }
+
+        return previousModel
+            ?? WhisperModel(rawValue: self.pipeline.settings.modelName)
+            ?? .largeV3Turbo
+    }
+
+    private func defaultLanguage(for transcript: Transcript) -> TranscriptionLanguage {
+        TranscriptionLanguage(rawValue: transcript.language)
+            ?? self.pipeline.settings.language
+    }
+
+    private func detailIdentity(for transcript: Transcript) -> String {
+        [
+            transcript.id,
+            transcript.completedAt,
+            transcript.language,
+            transcript.modelName ?? "",
+        ].joined(separator: "|")
     }
 }
 

@@ -27,7 +27,8 @@ final class TranscriptLibraryWindowManager {
             contentViewController: NSHostingController(
                 rootView: TranscriptLibraryView(
                     historyStore: historyStore,
-                    selection: self.selection
+                    selection: self.selection,
+                    pipeline: NativeTranscriptionStore.shared.pipeline
                 )
             )
         )

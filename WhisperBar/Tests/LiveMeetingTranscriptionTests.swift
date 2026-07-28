@@ -149,6 +149,59 @@ struct LiveMeetingTranscriptionTests {
         #expect(liveBuffer.availableSampleCount == 0)
     }
 
+    @Test
+    func liveAutomaticLanguageWaitsForThreeIndependentChunksBeforePinning() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = AppPaths(
+            projectRoot: root,
+            appSupport: root.appendingPathComponent("support", isDirectory: true),
+            stateDirectory: root.appendingPathComponent("state", isDirectory: true)
+        )
+        try paths.createRuntimeDirectories()
+        try FileManager.default.createDirectory(
+            at: paths.whisperModels.appendingPathComponent(WhisperModel.base.rawValue),
+            withIntermediateDirectories: true
+        )
+
+        var settings = PipelineSettings()
+        settings.draftModelName = WhisperModel.base.rawValue
+        settings.language = .automatic
+        let audioBuffer = LiveMeetingAudioBuffer()
+        let engine = FakeLiveTranscriptionEngine(
+            automaticLanguages: ["no", "sv", "sv"]
+        )
+        let transcriber = LiveMeetingTranscriber(
+            modelManager: ModelManager(paths: paths),
+            paths: paths,
+            audioBuffer: audioBuffer,
+            engine: engine,
+            chunkDuration: 0.05,
+            overlapDuration: 0,
+            minimumFlushDuration: 0.01,
+            pollInterval: .milliseconds(5),
+            settingsProvider: { settings }
+        )
+        let startedAt = Date()
+        transcriber.startSession(target: Self.target(), startedAt: startedAt)
+        audioBuffer.appendForTesting(
+            [Float](repeating: 0.25, count: 3_200),
+            source: .system,
+            capturedAt: startedAt
+        )
+
+        for _ in 0 ..< 500 where await engine.requestedLanguages.count < 4 {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+
+        let requestedLanguages = await engine.requestedLanguages
+        #expect(Array(requestedLanguages.prefix(3)) == [nil, nil, nil])
+        #expect(requestedLanguages.count >= 4)
+        #expect(requestedLanguages[3] == "sv")
+        _ = await transcriber.finishSession()
+    }
+
     private static func target() -> MeetingCaptureTarget {
         MeetingCaptureTarget(
             software: .googleMeet,
@@ -194,6 +247,12 @@ private actor FakeLiveTranscriptionEngine: LiveDraftTranscriptionEngine {
     private var loadedModel: String?
     private var transcriptionCount = 0
     private(set) var didUnload = false
+    private(set) var requestedLanguages: [String?] = []
+    private let automaticLanguages: [String]
+
+    init(automaticLanguages: [String] = ["en"]) {
+        self.automaticLanguages = automaticLanguages
+    }
 
     func loadModel(
         _ modelName: String,
@@ -211,8 +270,12 @@ private actor FakeLiveTranscriptionEngine: LiveDraftTranscriptionEngine {
         onProgress _: (@Sendable (EngineProgress) -> Void)?
     ) throws -> EngineTranscriptionOutput {
         guard self.loadedModel != nil else { throw FakeLiveEngineError.modelNotLoaded }
+        self.requestedLanguages.append(language)
         self.transcriptionCount += 1
         let duration = Double(audioSamples.count) / Double(LiveMeetingAudioBuffer.sampleRate)
+        let automaticLanguage = self.automaticLanguages[
+            min(self.transcriptionCount - 1, self.automaticLanguages.count - 1)
+        ]
         return EngineTranscriptionOutput(
             result: AppTranscriptionResult(
                 segments: [
@@ -222,7 +285,7 @@ private actor FakeLiveTranscriptionEngine: LiveDraftTranscriptionEngine {
                         text: "Live words \(self.transcriptionCount)"
                     ),
                 ],
-                language: language ?? "en",
+                language: language ?? automaticLanguage,
                 languageConfidence: 1,
                 audioDuration: duration,
                 processingTime: 0.01

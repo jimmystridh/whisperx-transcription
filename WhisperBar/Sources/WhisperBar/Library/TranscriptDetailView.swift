@@ -12,6 +12,7 @@ enum SpeakerPalette {
 @MainActor
 struct TranscriptDetailView: View {
     @StateObject private var store: TranscriptDetailStore
+    let onReprocess: (Transcript) -> Void
     @State private var searchQuery = ""
     @State private var editingSegmentID: Int?
     @State private var editingText = ""
@@ -23,8 +24,12 @@ struct TranscriptDetailView: View {
     @AppStorage(TranscriptMarkdownOptions.includeSpeakersKey)
     private var markdownIncludesSpeakers = true
 
-    init(transcript: Transcript) {
+    init(
+        transcript: Transcript,
+        onReprocess: @escaping (Transcript) -> Void
+    ) {
         _store = StateObject(wrappedValue: TranscriptDetailStore(transcript: transcript))
+        self.onReprocess = onReprocess
         _isNotesVisible = State(initialValue: transcript.hasManualNotes)
     }
 
@@ -181,6 +186,13 @@ struct TranscriptDetailView: View {
                 } label: {
                     Label("Review Speakers", systemImage: "person.wave.2")
                 }
+            }
+
+            Button {
+                self.store.saveNoteNow()
+                self.onReprocess(self.store.transcript)
+            } label: {
+                Label("Reprocess…", systemImage: "arrow.clockwise")
             }
 
             Button {

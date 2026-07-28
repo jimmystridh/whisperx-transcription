@@ -5,6 +5,107 @@ import XCTest
 
 final class NativeLanguageIntegrationTests: XCTestCase {
     @MainActor
+    func testKBWhisperSmallTranscribesSwedish() async throws {
+        guard ProcessInfo.processInfo.environment[
+            "WHISPERBAR_RUN_KB_WHISPER_INTEGRATION"
+        ] == "1" else {
+            throw XCTSkip(
+                "Set WHISPERBAR_RUN_KB_WHISPER_INTEGRATION=1 to validate KB-Whisper Small."
+            )
+        }
+
+        let runDirectory = Self.makeRunDirectory()
+        defer { try? FileManager.default.removeItem(at: runDirectory) }
+        try FileManager.default.createDirectory(
+            at: runDirectory,
+            withIntermediateDirectories: true
+        )
+        let fixture = SpeechFixture(
+            name: "kb-whisper-swedish",
+            voice: "Alva",
+            expectedLanguage: "sv",
+            expectedText: "Hej, det här är ett svenskt transkriberingstest för KB Whisper."
+        )
+        let audioURL = runDirectory.appendingPathComponent("\(fixture.name).m4a")
+        try Self.synthesize(fixture, to: audioURL)
+
+        let modelManager = ModelManager(paths: .live)
+        try await modelManager.downloadModel(WhisperModel.kbSmall.rawValue)
+        XCTAssertNotNil(modelManager.modelPath(for: WhisperModel.kbSmall.rawValue))
+
+        let engine = WhisperKitEngine(modelManager: modelManager)
+        try await engine.loadModel(
+            WhisperModel.kbSmall.rawValue,
+            computeDevice: .automatic,
+            onProgress: nil
+        )
+        let output = try await engine.transcribe(
+            audioURL: audioURL,
+            language: TranscriptionLanguage.swedish.rawValue,
+            onProgress: nil
+        )
+        await engine.unloadModel()
+
+        let recognizedText = output.result.segments.map(\.text).joined(separator: " ")
+        let wordErrorRate = Self.wordErrorRate(
+            expected: fixture.expectedText,
+            actual: recognizedText
+        )
+        print("KB_WHISPER_TRANSCRIPT=\(recognizedText)")
+        print("KB_WHISPER_WER=\(String(format: "%.3f", wordErrorRate))")
+        XCTAssertEqual(output.result.language, TranscriptionLanguage.swedish.rawValue)
+        XCTAssertFalse(recognizedText.isEmpty)
+        XCTAssertLessThanOrEqual(
+            wordErrorRate,
+            0.2,
+            "KB-Whisper exceeded the accepted 20% word error rate: \(recognizedText)"
+        )
+    }
+
+    @MainActor
+    func testRepresentativeRecordingLanguage() async throws {
+        guard let audioPath = ProcessInfo.processInfo.environment[
+            "WHISPERBAR_LANGUAGE_REGRESSION_AUDIO"
+        ] else {
+            throw XCTSkip(
+                "Set WHISPERBAR_LANGUAGE_REGRESSION_AUDIO to validate a representative recording."
+            )
+        }
+
+        let audioURL = URL(fileURLWithPath: audioPath)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: audioURL.path))
+        let engine = WhisperKitEngine(modelManager: ModelManager(paths: .live))
+        try await engine.loadModel(
+            ProcessInfo.processInfo.environment["WHISPERBAR_LANGUAGE_REGRESSION_MODEL"]
+                ?? WhisperModel.largeV3Turbo.rawValue,
+            computeDevice: .automatic,
+            onProgress: nil
+        )
+
+        let decision = try await engine.detectLanguage(audioURL: audioURL)
+        for (index, observation) in decision.observations.enumerated() {
+            print(
+                "LANGUAGE_SAMPLE_\(index + 1)=\(observation.language) "
+                    + "confidence=\(String(format: "%.3f", observation.confidence)) "
+                    + "sv=\(String(format: "%.3f", observation.probabilities["sv"] ?? 0)) "
+                    + "no=\(String(format: "%.3f", observation.probabilities["no"] ?? 0)) "
+                    + "en=\(String(format: "%.3f", observation.probabilities["en"] ?? 0))"
+            )
+        }
+        print(
+            "LANGUAGE_DECISION=\(decision.language) "
+                + "confidence=\(String(format: "%.3f", decision.confidence)) "
+                + "votes=\(decision.winningVotes)/\(decision.sampleCount)"
+        )
+
+        XCTAssertEqual(
+            decision.language,
+            ProcessInfo.processInfo.environment["WHISPERBAR_EXPECTED_LANGUAGE"] ?? "sv"
+        )
+        await engine.unloadModel()
+    }
+
+    @MainActor
     func testEnglishAndSwedishEndToEnd() async throws {
         guard ProcessInfo.processInfo.environment["WHISPERBAR_RUN_INTEGRATION_TESTS"] == "1" else {
             throw XCTSkip("Set WHISPERBAR_RUN_INTEGRATION_TESTS=1 to run model-backed language validation.")

@@ -1,0 +1,225 @@
+import Foundation
+import Testing
+
+@testable import WhisperBar
+
+@Suite(.serialized)
+@MainActor
+struct TranscriptReprocessingTests {
+    @Test
+    func reprocessesInPlaceWithOverridesAndPreservesNotesAndRecording() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let paths = AppPaths(
+            projectRoot: root,
+            appSupport: root.appendingPathComponent("support", isDirectory: true),
+            stateDirectory: root.appendingPathComponent("state", isDirectory: true)
+        )
+        try paths.createRuntimeDirectories()
+        try FileManager.default.createDirectory(
+            at: paths.whisperModels.appendingPathComponent(
+                WhisperModel.small.rawValue,
+                isDirectory: true
+            ),
+            withIntermediateDirectories: true
+        )
+
+        let recordingURL = paths.archive.appendingPathComponent("Weekly sync.m4a")
+        try Data("archived audio".utf8).write(to: recordingURL)
+        let transcriptURL = paths.transcripts.appendingPathComponent("Weekly sync.txt")
+        try "Old transcript".write(to: transcriptURL, atomically: true, encoding: .utf8)
+        let transcript = Transcript(
+            id: "meeting-42",
+            originalFilename: recordingURL.lastPathComponent,
+            transcriptPath: transcriptURL.path,
+            completedAt: "2026-07-27T10:00:00Z",
+            durationSeconds: 60,
+            language: "en",
+            speakerCount: 0,
+            success: true,
+            error: nil,
+            modelName: WhisperModel.base.rawValue
+        )
+        try JSONEncoder().encode(["transcripts": [transcript]])
+            .write(to: paths.historyFile, options: .atomic)
+
+        let noteRepository = TranscriptNoteRepository(paths: paths)
+        let noteReference = TranscriptNoteReference(
+            documentID: transcript.id,
+            baseName: "Weekly sync",
+            originalFilename: transcript.originalFilename,
+            paths: paths
+        )
+        try noteRepository.save(
+            reference: noteReference,
+            title: "Customer follow-up",
+            notes: "Keep this decision."
+        )
+
+        let engine = ReprocessingTranscriptionEngine()
+        let pipeline = TranscriptionPipeline(
+            modelManager: ModelManager(paths: paths),
+            paths: paths,
+            modelIdleTimeout: .seconds(60),
+            engine: engine
+        )
+        pipeline.settings.enableDiarization = false
+        pipeline.settings.enableFastDraft = true
+        pipeline.settings.modelName = WhisperModel.base.rawValue
+        pipeline.settings.language = .automatic
+        pipeline.settings.outputFormats = [.txt, .json]
+
+        try pipeline.reprocess(
+            transcript,
+            model: .small,
+            language: .swedish
+        )
+        try await Self.waitUntilReprocessingFinishes(pipeline)
+
+        let request = await engine.lastRequest
+        #expect(request?.model == WhisperModel.small.rawValue)
+        #expect(request?.language == TranscriptionLanguage.swedish.rawValue)
+        #expect(pipeline.settings.modelName == WhisperModel.base.rawValue)
+        #expect(pipeline.settings.language == .automatic)
+
+        let historyData = try Data(contentsOf: paths.historyFile)
+        let history = try JSONDecoder().decode(
+            [String: [Transcript]].self,
+            from: historyData
+        )
+        let updated = try #require(history["transcripts"]?.first)
+        #expect(history["transcripts"]?.count == 1)
+        #expect(updated.id == transcript.id)
+        #expect(updated.originalFilename == transcript.originalFilename)
+        #expect(updated.transcriptPath == transcript.transcriptPath)
+        #expect(updated.modelName == WhisperModel.small.rawValue)
+        #expect(updated.language == TranscriptionLanguage.swedish.rawValue)
+        #expect(try String(contentsOf: transcriptURL, encoding: .utf8).contains("Ny svensk text"))
+
+        #expect(FileManager.default.fileExists(atPath: recordingURL.path))
+        let archivedRecordings = try FileManager.default.contentsOfDirectory(
+            at: paths.archive,
+            includingPropertiesForKeys: nil
+        )
+        #expect(archivedRecordings.map(\.lastPathComponent) == [recordingURL.lastPathComponent])
+
+        let note = try noteRepository.load(reference: noteReference)
+        #expect(note.title == "Customer follow-up")
+        #expect(note.notes == "Keep this decision.")
+    }
+
+    @Test
+    func reportsWhenArchivedRecordingIsUnavailable() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let paths = AppPaths(
+            projectRoot: root,
+            appSupport: root.appendingPathComponent("support", isDirectory: true),
+            stateDirectory: root.appendingPathComponent("state", isDirectory: true)
+        )
+        try paths.createRuntimeDirectories()
+        let transcript = Transcript(
+            id: "missing-source",
+            originalFilename: "Unavailable meeting.m4a",
+            transcriptPath: paths.transcripts.appendingPathComponent("Unavailable meeting.txt").path,
+            completedAt: "2026-07-27T10:00:00Z",
+            durationSeconds: 60,
+            language: "en",
+            speakerCount: 0,
+            success: true,
+            error: nil
+        )
+        let pipeline = TranscriptionPipeline(
+            modelManager: ModelManager(paths: paths),
+            paths: paths,
+            engine: ReprocessingTranscriptionEngine()
+        )
+
+        do {
+            try pipeline.reprocess(
+                transcript,
+                model: .small,
+                language: .swedish
+            )
+            Issue.record("Expected reprocessing to require the archived recording")
+        } catch {
+            #expect(error.localizedDescription.contains("could not be found"))
+        }
+    }
+
+    private static func waitUntilReprocessingFinishes(
+        _ pipeline: TranscriptionPipeline
+    ) async throws {
+        for _ in 0 ..< 500 {
+            if pipeline.queueCount == 0,
+               !pipeline.isProcessing,
+               pipeline.currentFile == nil,
+               pipeline.lastResult?.modelName == WhisperModel.small.rawValue
+            {
+                return
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        Issue.record("Timed out waiting for reprocessing to finish")
+    }
+}
+
+private actor ReprocessingTranscriptionEngine: NativeTranscriptionEngine {
+    struct Request: Sendable {
+        let model: String
+        let language: String?
+    }
+
+    private var loadedModel: String?
+    private(set) var lastRequest: Request?
+
+    func loadModel(
+        _ modelName: String,
+        computeDevice _: ComputeDevice,
+        onProgress: (@Sendable (EngineProgress) -> Void)?
+    ) {
+        self.loadedModel = modelName
+        onProgress?(EngineProgress(stage: .loading, percent: 20, detail: "Ready"))
+    }
+
+    func transcribe(
+        audioURL _: URL,
+        language: String?,
+        onProgress: (@Sendable (EngineProgress) -> Void)?
+    ) throws -> EngineTranscriptionOutput {
+        guard let loadedModel else {
+            throw ReprocessingTestError.modelNotLoaded
+        }
+        self.lastRequest = Request(model: loadedModel, language: language)
+        onProgress?(EngineProgress(stage: .transcribing, percent: 90, detail: "Transcribing"))
+        return EngineTranscriptionOutput(
+            result: AppTranscriptionResult(
+                segments: [
+                    AppTranscriptionSegment(
+                        start: 0,
+                        end: 3,
+                        text: "Ny svensk text"
+                    ),
+                ],
+                language: language ?? "en",
+                languageConfidence: 1,
+                audioDuration: 3,
+                processingTime: 0.01
+            ),
+            audioSamples: [],
+            whisperResults: []
+        )
+    }
+
+    func unloadModel() {
+        self.loadedModel = nil
+    }
+}
+
+private enum ReprocessingTestError: Error {
+    case modelNotLoaded
+}
