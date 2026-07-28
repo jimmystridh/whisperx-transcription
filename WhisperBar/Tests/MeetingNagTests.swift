@@ -141,6 +141,142 @@ struct MeetingNagTests {
     }
 
     @Test
+    func neverNagsForDeclinedMeetings() {
+        let declined = Self.makeEvent(
+            startingIn: 30,
+            from: self.reference,
+            attendanceStatus: .declined
+        )
+
+        #expect(MeetingNagPlanner.eventToNag(
+            events: [declined],
+            state: MeetingNagState(),
+            leadTime: 60,
+            now: self.reference
+        ) == nil)
+    }
+
+    @Test
+    func resolvesDeclinedStatusWhenEventKitMarksTheCurrentUser() {
+        let status = CalendarAttendanceResolver.status(
+            organizer: Self.participant(name: "Organizer", status: "Accepted"),
+            participants: [
+                Self.participant(
+                    name: "Jimmy Strid",
+                    email: "jimmy@example.com",
+                    status: "Declined",
+                    isCurrentUser: true
+                ),
+            ],
+            accountNames: ["Work"],
+            currentUserNames: ["Jimmy Strid"]
+        )
+
+        #expect(status == .declined)
+    }
+
+    @Test
+    func resolvesDeclinedStatusFromCalendarAccountWhenCurrentUserFlagIsMissing() {
+        let status = CalendarAttendanceResolver.status(
+            organizer: Self.participant(name: "Organizer", status: "Accepted"),
+            participants: [
+                Self.participant(
+                    name: "Jimmy",
+                    email: "jimmy@example.com",
+                    status: "Declined"
+                ),
+            ],
+            accountNames: ["Work (jimmy@example.com)"],
+            currentUserNames: []
+        )
+
+        #expect(status == .declined)
+    }
+
+    @Test
+    func doesNotTreatAnotherDeclinedAttendeeAsTheCurrentUser() {
+        let status = CalendarAttendanceResolver.status(
+            organizer: Self.participant(
+                name: "Jimmy Strid",
+                status: "Accepted",
+                isCurrentUser: true
+            ),
+            participants: [
+                Self.participant(
+                    name: "Taylor",
+                    email: "taylor@example.com",
+                    status: "Declined"
+                ),
+            ],
+            accountNames: ["Work (jimmy@example.com)"],
+            currentUserNames: ["Jimmy Strid"]
+        )
+
+        #expect(status == .organizer)
+    }
+
+    @Test
+    func treatsSharedCalendarEventWithoutCurrentAttendeeAsNotParticipating() {
+        let status = CalendarAttendanceResolver.status(
+            organizer: Self.participant(
+                name: "Team facilitator",
+                email: "facilitator@example.com",
+                status: "Accepted"
+            ),
+            participants: [
+                Self.participant(
+                    name: "Taylor",
+                    email: "taylor@example.com",
+                    status: "Accepted"
+                ),
+                Self.participant(
+                    name: "Morgan",
+                    email: "morgan@example.com",
+                    status: "Accepted"
+                ),
+            ],
+            accountNames: ["Work (jimmy@example.com)"],
+            currentUserNames: ["Jimmy Strid"]
+        )
+
+        #expect(status == .notParticipant)
+        let event = Self.makeEvent(
+            startingIn: 30,
+            from: self.reference,
+            attendanceStatus: status
+        )
+        #expect(MeetingNagPlanner.eventToNag(
+            events: [event],
+            state: MeetingNagState(),
+            leadTime: 60,
+            now: self.reference
+        ) == nil)
+    }
+
+    @Test
+    func keepsPersonalEventsWithoutAttendeesEligible() {
+        let status = CalendarAttendanceResolver.status(
+            organizer: nil,
+            participants: [],
+            accountNames: ["jimmy@example.com"],
+            currentUserNames: ["Jimmy Strid"]
+        )
+
+        #expect(status == .unknown)
+        let event = Self.makeEvent(
+            startingIn: 30,
+            from: self.reference,
+            attendanceStatus: status
+        )
+        #expect(MeetingNagPlanner.eventToNag(
+            events: [event],
+            state: MeetingNagState(),
+            leadTime: 60,
+            now: self.reference
+        ) == event)
+    }
+
+    @Test
     func recurringOccurrencesTrackStateIndependently() {
         let today = Self.makeEvent(id: "daily", startingIn: 30, from: self.reference)
         let tomorrow = Self.makeEvent(
@@ -222,7 +358,8 @@ struct MeetingNagTests {
         startingIn offset: TimeInterval,
         from reference: Date,
         duration: TimeInterval = 30 * 60,
-        meetingURL: URL? = URL(string: "https://meet.google.com/abc-defg-hij")
+        meetingURL: URL? = URL(string: "https://meet.google.com/abc-defg-hij"),
+        attendanceStatus: CalendarAttendanceStatus = .unknown
     ) -> UpcomingCalendarEvent {
         let start = reference.addingTimeInterval(offset)
         return UpcomingCalendarEvent(
@@ -231,7 +368,23 @@ struct MeetingNagTests {
             startDate: start,
             endDate: start.addingTimeInterval(duration),
             meetingURL: meetingURL,
-            calendarColorHex: "#4A90D9"
+            calendarColorHex: "#4A90D9",
+            attendanceStatus: attendanceStatus
+        )
+    }
+
+    private static func participant(
+        name: String,
+        email: String? = nil,
+        status: String,
+        isCurrentUser: Bool = false
+    ) -> CalendarParticipant {
+        CalendarParticipant(
+            name: name,
+            email: email,
+            status: status,
+            role: "Required",
+            isCurrentUser: isCurrentUser
         )
     }
 }

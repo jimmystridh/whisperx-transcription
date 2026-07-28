@@ -21,6 +21,127 @@ struct CalendarParticipant: Codable, Equatable, Hashable, Sendable, Identifiable
     }
 }
 
+enum CalendarAttendanceStatus: String, Equatable, Hashable, Sendable {
+    case unknown
+    case pending
+    case accepted
+    case declined
+    case tentative
+    case organizer
+    case notParticipant
+
+    var shouldNotify: Bool {
+        self != .declined && self != .notParticipant
+    }
+}
+
+enum CalendarAttendanceResolver {
+    static func status(
+        organizer: CalendarParticipant?,
+        participants: [CalendarParticipant],
+        accountNames: [String],
+        currentUserNames: [String]
+    ) -> CalendarAttendanceStatus {
+        let accountEmails = self.emailAddresses(in: accountNames)
+        let normalizedCurrentUserNames = Set(
+            currentUserNames.compactMap(self.normalizedName)
+        )
+
+        if let organizer,
+           organizer.isCurrentUser
+               || self.matches(
+                   organizer,
+                   accountEmails: accountEmails,
+                   currentUserNames: normalizedCurrentUserNames
+               )
+        {
+            return .organizer
+        }
+
+        let directMatches = participants.filter(\.isCurrentUser)
+        if let status = self.resolvedStatus(from: directMatches) {
+            return status
+        }
+
+        let inferredMatches = participants.filter {
+            self.matches(
+                $0,
+                accountEmails: accountEmails,
+                currentUserNames: normalizedCurrentUserNames
+            )
+        }
+        if let status = self.resolvedStatus(from: inferredMatches) {
+            return status
+        }
+        return participants.isEmpty ? .unknown : .notParticipant
+    }
+
+    private static func resolvedStatus(
+        from participants: [CalendarParticipant]
+    ) -> CalendarAttendanceStatus? {
+        let statuses = participants.map(\.attendanceStatus)
+        if statuses.contains(.declined) { return .declined }
+        if statuses.contains(.accepted) { return .accepted }
+        if statuses.contains(.tentative) { return .tentative }
+        if statuses.contains(.pending) { return .pending }
+        return statuses.first
+    }
+
+    private static func matches(
+        _ participant: CalendarParticipant,
+        accountEmails: Set<String>,
+        currentUserNames: Set<String>
+    ) -> Bool {
+        if let email = participant.email?.lowercased(),
+           accountEmails.contains(email)
+        {
+            return true
+        }
+        guard let participantName = self.normalizedName(participant.name) else {
+            return false
+        }
+        return currentUserNames.contains(participantName)
+    }
+
+    private static func emailAddresses(in values: [String]) -> Set<String> {
+        let pattern = #"[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}"#
+        return Set(values.flatMap { value -> [String] in
+            let range = NSRange(value.startIndex ..< value.endIndex, in: value)
+            guard let expression = try? NSRegularExpression(
+                pattern: pattern,
+                options: [.caseInsensitive]
+            ) else {
+                return []
+            }
+            return expression.matches(in: value, range: range).compactMap { match in
+                Range(match.range, in: value).map {
+                    String(value[$0]).lowercased()
+                }
+            }
+        })
+    }
+
+    private static func normalizedName(_ value: String) -> String? {
+        let normalized = value
+            .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+            .split(whereSeparator: { $0.isWhitespace })
+            .joined(separator: " ")
+        return normalized.count >= 3 ? normalized : nil
+    }
+}
+
+private extension CalendarParticipant {
+    var attendanceStatus: CalendarAttendanceStatus {
+        switch self.status.lowercased() {
+        case "pending": .pending
+        case "accepted": .accepted
+        case "declined": .declined
+        case "tentative": .tentative
+        default: .unknown
+        }
+    }
+}
+
 struct CalendarMeetingContext: Codable, Equatable, Sendable {
     let eventIdentifier: String
     let title: String
@@ -105,15 +226,28 @@ enum CalendarMeetingMatcher {
     static func bestMatch(
         candidates: [CalendarEventCandidate],
         target: MeetingCaptureTarget,
-        at meetingStart: Date
+        at meetingStart: Date,
+        currentUserNames: [String] = [NSFullUserName(), NSUserName()]
     ) -> CalendarEventCandidate? {
         let eligible = candidates.filter {
             !$0.isAllDay
                 && $0.endDate >= meetingStart.addingTimeInterval(-15 * 60)
                 && $0.startDate <= meetingStart.addingTimeInterval(30 * 60)
+                && self.attendanceStatus(
+                    for: $0,
+                    currentUserNames: currentUserNames
+                ).shouldNotify
         }
         let scored = eligible.map { candidate in
-            (candidate, self.score(candidate, target: target, at: meetingStart))
+            (
+                candidate,
+                self.score(
+                    candidate,
+                    target: target,
+                    at: meetingStart,
+                    currentUserNames: currentUserNames
+                )
+            )
         }
         guard let best = scored.max(by: { lhs, rhs in
             if lhs.1 == rhs.1 {
@@ -132,15 +266,10 @@ enum CalendarMeetingMatcher {
     private static func score(
         _ candidate: CalendarEventCandidate,
         target: MeetingCaptureTarget,
-        at meetingStart: Date
+        at meetingStart: Date,
+        currentUserNames: [String]
     ) -> Int {
-        var score = 0
-        if candidate.startDate <= meetingStart, candidate.endDate >= meetingStart {
-            score += 100
-        } else {
-            let minutes = abs(candidate.startDate.timeIntervalSince(meetingStart)) / 60
-            score += max(0, 70 - Int(minutes * 3))
-        }
+        var score = self.timingScore(candidate, at: meetingStart)
 
         let details = candidate.searchableDetails.lowercased()
         if self.matchesSoftwareURL(candidate.meetingURL, software: target.software)
@@ -157,8 +286,53 @@ enum CalendarMeetingMatcher {
 
         if candidate.isGoogleCalendar { score += 20 }
         if !candidate.participants.isEmpty { score += 10 }
+        let attendanceScore: Int = switch self.attendanceStatus(
+            for: candidate,
+            currentUserNames: currentUserNames
+        ) {
+        case .organizer: 30
+        case .accepted: 25
+        case .tentative: 10
+        case .pending: 5
+        case .unknown, .declined, .notParticipant: 0
+        }
+        score += attendanceScore
         if candidate.title.localizedCaseInsensitiveContains("busy") { score -= 40 }
         return score
+    }
+
+    private static func timingScore(
+        _ candidate: CalendarEventCandidate,
+        at meetingStart: Date
+    ) -> Int {
+        let secondsUntilStart = candidate.startDate.timeIntervalSince(meetingStart)
+        if secondsUntilStart >= 0 {
+            let minutesUntilStart = secondsUntilStart / 60
+            if minutesUntilStart <= 10 {
+                return 140 - Int(minutesUntilStart * 4)
+            }
+            return max(0, 100 - Int(minutesUntilStart * 3))
+        }
+
+        if candidate.endDate >= meetingStart {
+            let minutesSinceStart = abs(secondsUntilStart) / 60
+            return max(40, 120 - Int(minutesSinceStart * 2))
+        }
+
+        let minutesSinceEnd = meetingStart.timeIntervalSince(candidate.endDate) / 60
+        return max(0, 30 - Int(minutesSinceEnd * 2))
+    }
+
+    private static func attendanceStatus(
+        for candidate: CalendarEventCandidate,
+        currentUserNames: [String]
+    ) -> CalendarAttendanceStatus {
+        CalendarAttendanceResolver.status(
+            organizer: candidate.organizer,
+            participants: candidate.participants,
+            accountNames: [candidate.accountName, candidate.calendarName],
+            currentUserNames: currentUserNames
+        )
     }
 
     private static func matchesSoftwareURL(_ url: URL?, software: MeetingSoftware) -> Bool {
@@ -300,24 +474,27 @@ final class MeetingCalendarService: ObservableObject {
             calendars: self.eventStore.calendars(for: .event)
         )
         return self.eventStore.events(matching: predicate)
-            .filter { event in
+            .compactMap { event -> UpcomingCalendarEvent? in
                 guard !event.isAllDay, event.status != .canceled, event.endDate > now else {
-                    return false
+                    return nil
                 }
-                let ownStatus = event.attendees?
-                    .first(where: \.isCurrentUser)?
-                    .participantStatus
-                return ownStatus != .declined
-            }
-            .map { event in
                 let candidate = Self.candidate(event)
+                let attendanceStatus = CalendarAttendanceResolver.status(
+                    organizer: candidate.organizer,
+                    participants: candidate.participants,
+                    accountNames: [candidate.accountName, candidate.calendarName],
+                    currentUserNames: [NSFullUserName(), NSUserName()]
+                )
+                guard attendanceStatus.shouldNotify else { return nil }
+
                 return UpcomingCalendarEvent(
                     id: candidate.eventIdentifier,
                     title: candidate.title,
                     startDate: candidate.startDate,
                     endDate: candidate.endDate,
                     meetingURL: candidate.meetingURL,
-                    calendarColorHex: Self.hexString(from: event.calendar.cgColor)
+                    calendarColorHex: Self.hexString(from: event.calendar.cgColor),
+                    attendanceStatus: attendanceStatus
                 )
             }
             .sorted { $0.startDate < $1.startDate }

@@ -45,7 +45,7 @@ struct MeetingCalendarTests {
             start: now.addingTimeInterval(-120),
             end: now.addingTimeInterval(3_000),
             details: "Customer planning",
-            participants: [Self.participant("Taylor")]
+            participants: [Self.participant("Taylor", isCurrentUser: true)]
         )
         let later = Self.candidate(
             id: "later",
@@ -62,6 +62,62 @@ struct MeetingCalendarTests {
         )
 
         #expect(matched?.eventIdentifier == "active")
+    }
+
+    @Test
+    func nonParticipantEventCannotNameARecordingEvenWithAnExactMeetingCode() {
+        let joinedAt = Date(timeIntervalSince1970: 1_800_000_000)
+        let unrelated = Self.candidate(
+            id: "unrelated",
+            title: "Backlog refinement",
+            start: joinedAt.addingTimeInterval(-27 * 60),
+            end: joinedAt.addingTimeInterval(33 * 60),
+            details: "Join https://meet.google.com/abc-defg-hij",
+            participants: [Self.participant("Someone Else")],
+            meetingURL: URL(string: "https://meet.google.com/abc-defg-hij")
+        )
+
+        let matched = CalendarMeetingMatcher.bestMatch(
+            candidates: [unrelated],
+            target: Self.target(),
+            at: joinedAt,
+            currentUserNames: ["Jimmy Strid"]
+        )
+
+        #expect(matched == nil)
+    }
+
+    @Test
+    func joiningThreeMinutesEarlyPrefersTheImminentMeeting() {
+        let joinedAt = Date(timeIntervalSince1970: 1_800_000_000)
+        let currentUser = Self.participant("Jimmy Strid", isCurrentUser: true)
+        let longRunning = Self.candidate(
+            id: "long-running",
+            title: "Earlier meeting",
+            start: joinedAt.addingTimeInterval(-27 * 60),
+            end: joinedAt.addingTimeInterval(33 * 60),
+            details: "https://meet.google.com/old-meeting",
+            participants: [currentUser],
+            meetingURL: URL(string: "https://meet.google.com/old-meeting")
+        )
+        let imminent = Self.candidate(
+            id: "imminent",
+            title: "14:30 meeting",
+            start: joinedAt.addingTimeInterval(3 * 60),
+            end: joinedAt.addingTimeInterval(63 * 60),
+            details: "https://meet.google.com/new-meeting",
+            participants: [currentUser],
+            meetingURL: URL(string: "https://meet.google.com/new-meeting")
+        )
+
+        let matched = CalendarMeetingMatcher.bestMatch(
+            candidates: [longRunning, imminent],
+            target: Self.target(windowTitle: "Afternoon meeting - Google Meet"),
+            at: joinedAt,
+            currentUserNames: ["Jimmy Strid"]
+        )
+
+        #expect(matched?.eventIdentifier == "imminent")
     }
 
     @Test
@@ -195,13 +251,16 @@ struct MeetingCalendarTests {
         )
     }
 
-    private static func participant(_ name: String) -> CalendarParticipant {
+    private static func participant(
+        _ name: String,
+        isCurrentUser: Bool = false
+    ) -> CalendarParticipant {
         CalendarParticipant(
             name: name,
             email: "\(name.lowercased())@example.com",
             status: "Accepted",
             role: "Required",
-            isCurrentUser: false
+            isCurrentUser: isCurrentUser
         )
     }
 

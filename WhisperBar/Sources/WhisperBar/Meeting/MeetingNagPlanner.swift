@@ -7,6 +7,25 @@ struct UpcomingCalendarEvent: Identifiable, Equatable, Hashable, Sendable {
     let endDate: Date
     let meetingURL: URL?
     let calendarColorHex: String?
+    let attendanceStatus: CalendarAttendanceStatus
+
+    init(
+        id: String,
+        title: String,
+        startDate: Date,
+        endDate: Date,
+        meetingURL: URL?,
+        calendarColorHex: String?,
+        attendanceStatus: CalendarAttendanceStatus = .unknown
+    ) {
+        self.id = id
+        self.title = title
+        self.startDate = startDate
+        self.endDate = endDate
+        self.meetingURL = meetingURL
+        self.calendarColorHex = calendarColorHex
+        self.attendanceStatus = attendanceStatus
+    }
 
     var occurrenceKey: String {
         "\(self.id)@\(Int(self.startDate.timeIntervalSince1970))"
@@ -51,6 +70,7 @@ enum MeetingNagPlanner {
         events
             .filter { event in
                 guard now < event.endDate,
+                      event.attendanceStatus.shouldNotify,
                       !state.dismissedKeys.contains(event.occurrenceKey)
                 else {
                     return false
