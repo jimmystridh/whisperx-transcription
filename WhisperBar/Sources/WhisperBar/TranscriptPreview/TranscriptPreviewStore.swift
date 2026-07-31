@@ -99,7 +99,13 @@ final class TranscriptPreviewStore: ObservableObject {
     @Published private(set) var hasTranscript: Bool
     @Published private(set) var title: String
     @Published private(set) var notes: String
+    @Published private(set) var generatedMeetingNotes: String
+    @Published private(set) var generatedMeetingNotesLanguage: MeetingNotesLanguage?
+    @Published private(set) var generatedMeetingNotesAt: Date?
+    @Published private(set) var isGeneratingMeetingNotes = false
+    @Published private(set) var meetingNotesGenerationError: String?
     @Published private(set) var calendarContext: CalendarMeetingContext?
+    @Published private(set) var latestGoogleDocsExport: GoogleDocsExportRecord?
 
     let reference: TranscriptNoteReference
     let jsonURL: URL
@@ -107,6 +113,7 @@ final class TranscriptPreviewStore: ObservableObject {
     let noteMarkdownURL: URL
 
     private let noteRepository: TranscriptNoteRepository
+    private let meetingNotesManager: MeetingNotesGenerationManager
     private var lastData: Data?
     private var lastNoteUpdatedAt: Date
     private var pollingTask: Task<Void, Never>?
@@ -190,7 +197,18 @@ final class TranscriptPreviewStore: ObservableObject {
         self.hasTranscript = initialData != nil
         self.title = note.title
         self.notes = note.notes
+        self.generatedMeetingNotes = note.generatedNotes ?? ""
+        self.generatedMeetingNotesLanguage = note.generatedNotesLanguage
+        self.generatedMeetingNotesAt = note.generatedAt
+        self.meetingNotesManager = .shared
+        self.isGeneratingMeetingNotes = self.meetingNotesManager.isGenerating(
+            baseName: reference.baseName
+        )
+        self.meetingNotesGenerationError = self.meetingNotesManager.failure(
+            baseName: reference.baseName
+        )
         self.calendarContext = note.calendarContext
+        self.latestGoogleDocsExport = note.googleDocsExports?.last
         self.lastNoteUpdatedAt = note.updatedAt
         self.jsonURL = reference.jsonURL
         self.textURL = reference.textURL
@@ -206,6 +224,7 @@ final class TranscriptPreviewStore: ObservableObject {
                 }
                 self.refresh()
                 self.refreshNoteDocument()
+                self.refreshMeetingNotesGenerationState()
             }
         }
     }
@@ -217,6 +236,26 @@ final class TranscriptPreviewStore: ObservableObject {
     var modelDisplayName: String {
         guard let modelName = self.snapshot.modelName else { return "Unknown model" }
         return WhisperModel(rawValue: modelName)?.displayName ?? modelName
+    }
+
+    var defaultMeetingNotesLanguage: MeetingNotesLanguage {
+        MeetingNotesLanguage.defaultLanguage(forTranscriptLanguage: self.snapshot.language)
+    }
+
+    var canGenerateMeetingNotes: Bool {
+        self.hasTranscript && !self.isDraft && !self.snapshot.excerpts.isEmpty
+    }
+
+    var googleDocsExportSource: GoogleDocsExportSource {
+        GoogleDocsExportSource(
+            reference: self.reference,
+            title: self.title,
+            generatedNotes: self.generatedMeetingNotes,
+            language: self.generatedMeetingNotesLanguage,
+            generatedAt: self.generatedMeetingNotesAt,
+            calendarContext: self.calendarContext,
+            previousExport: self.latestGoogleDocsExport
+        )
     }
 
     func excerpts(matching query: String) -> [TranscriptPreviewExcerpt] {
@@ -280,6 +319,37 @@ final class TranscriptPreviewStore: ObservableObject {
         }
     }
 
+    func generateMeetingNotes(language: MeetingNotesLanguage) {
+        guard self.canGenerateMeetingNotes else {
+            self.meetingNotesGenerationError = (
+                self.isDraft || !self.hasTranscript
+                    ? MeetingNotesGenerationError.finalTranscriptRequired
+                    : MeetingNotesGenerationError.emptyTranscript
+            ).localizedDescription
+            return
+        }
+        self.saveNoteNow()
+        self.isGeneratingMeetingNotes = true
+        self.meetingNotesGenerationError = nil
+        let reference = self.reference
+        self.meetingNotesManager.generate(
+            reference: reference,
+            language: language
+        ) { [weak self] outcome in
+            guard let self else { return }
+            switch outcome {
+            case let .success(saved):
+                self.applyGeneratedNotes(from: saved)
+                self.lastNoteUpdatedAt = saved.updatedAt
+                self.isGeneratingMeetingNotes = false
+                self.meetingNotesGenerationError = nil
+            case let .failure(message):
+                self.meetingNotesGenerationError = message
+                self.isGeneratingMeetingNotes = false
+            }
+        }
+    }
+
     func combinedMarkdown(options: TranscriptMarkdownOptions = .default) -> String {
         var output = "# \(self.title)\n\n"
         if let context = self.calendarContext {
@@ -293,6 +363,9 @@ final class TranscriptPreviewStore: ObservableObject {
             if !invitees.isEmpty {
                 output += "**Invitees:** \(invitees.map(\.displayName).joined(separator: ", "))\n\n"
             }
+        }
+        if !self.generatedMeetingNotes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            output += "## Generated meeting notes\n\n\(self.generatedMeetingNotes)\n\n"
         }
         output += "## My notes\n\n\(self.notes)\n\n"
         output += "## Transcript\n\n"
@@ -316,8 +389,25 @@ final class TranscriptPreviewStore: ObservableObject {
         }
         self.title = note.title
         self.notes = note.notes
+        self.applyGeneratedNotes(from: note)
         self.calendarContext = note.calendarContext
+        self.latestGoogleDocsExport = note.googleDocsExports?.last
         self.lastNoteUpdatedAt = note.updatedAt
+    }
+
+    private func applyGeneratedNotes(from note: TranscriptNoteDocument) {
+        self.generatedMeetingNotes = note.generatedNotes ?? ""
+        self.generatedMeetingNotesLanguage = note.generatedNotesLanguage
+        self.generatedMeetingNotesAt = note.generatedAt
+    }
+
+    private func refreshMeetingNotesGenerationState() {
+        self.isGeneratingMeetingNotes = self.meetingNotesManager.isGenerating(
+            baseName: self.reference.baseName
+        )
+        self.meetingNotesGenerationError = self.meetingNotesManager.failure(
+            baseName: self.reference.baseName
+        )
     }
 
     private func scheduleNoteSave() {

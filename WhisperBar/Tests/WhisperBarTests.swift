@@ -103,6 +103,7 @@ struct ModelTests {
         settings.numberOfSpeakers = 3
         settings.outputFormats = [.txt, .srt, .json]
         settings.enableFastDraft = true
+        settings.enableAutomaticMeetingNotes = false
         settings.draftModelName = WhisperModel.base.rawValue
 
         let encoded = try JSONEncoder().encode(settings)
@@ -112,10 +113,12 @@ struct ModelTests {
         #expect(decoded.numberOfSpeakers == 3)
         #expect(decoded.outputFormats == [.txt, .srt, .json])
         #expect(decoded.enableFastDraft)
+        #expect(!decoded.enableAutomaticMeetingNotes)
         #expect(decoded.draftModelName == WhisperModel.base.rawValue)
         #expect(decoded.automaticModelSelection)
         #expect(PipelineSettings().outputFormats == Set(OutputFormat.allCases))
         #expect(PipelineSettings().enableFastDraft)
+        #expect(PipelineSettings().enableAutomaticMeetingNotes)
         #expect(PipelineSettings().automaticModelSelection)
     }
 
@@ -136,6 +139,7 @@ struct ModelTests {
         let settings = try JSONDecoder().decode(PipelineSettings.self, from: legacyData)
 
         #expect(settings.enableFastDraft)
+        #expect(settings.enableAutomaticMeetingNotes)
         #expect(settings.draftModelName == WhisperModel.base.rawValue)
         #expect(settings.automaticModelSelection)
     }

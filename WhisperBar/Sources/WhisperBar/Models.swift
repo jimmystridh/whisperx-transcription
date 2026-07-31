@@ -27,6 +27,7 @@ struct Transcript: Identifiable, Codable, Sendable {
     let modelName: String?
     var customTitle: String?
     var manualNotes: String
+    var generatedMeetingNotes: String
     var notesMarkdownPath: String?
 
     init(
@@ -43,6 +44,7 @@ struct Transcript: Identifiable, Codable, Sendable {
         modelName: String? = nil,
         customTitle: String? = nil,
         manualNotes: String = "",
+        generatedMeetingNotes: String = "",
         notesMarkdownPath: String? = nil
     ) {
         self.id = id
@@ -58,6 +60,7 @@ struct Transcript: Identifiable, Codable, Sendable {
         self.modelName = modelName
         self.customTitle = customTitle
         self.manualNotes = manualNotes
+        self.generatedMeetingNotes = generatedMeetingNotes
         self.notesMarkdownPath = notesMarkdownPath
     }
 
@@ -93,6 +96,7 @@ struct Transcript: Identifiable, Codable, Sendable {
         self.modelName = try container.decodeIfPresent(String.self, forKey: .modelName)
         self.customTitle = nil
         self.manualNotes = ""
+        self.generatedMeetingNotes = ""
         self.notesMarkdownPath = nil
     }
 
@@ -142,10 +146,19 @@ struct Transcript: Identifiable, Codable, Sendable {
         !self.manualNotes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    var hasGeneratedMeetingNotes: Bool {
+        !self.generatedMeetingNotes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var hasMeetingNotes: Bool {
+        self.hasManualNotes || self.hasGeneratedMeetingNotes
+    }
+
     func applying(note: TranscriptNoteDocument, markdownURL: URL) -> Transcript {
         var transcript = self
         transcript.customTitle = note.title
         transcript.manualNotes = note.notes
+        transcript.generatedMeetingNotes = note.generatedNotes ?? ""
         transcript.notesMarkdownPath = markdownURL.path
         return transcript
     }

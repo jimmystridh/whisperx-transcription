@@ -214,6 +214,10 @@ struct NativeMenuContent: View {
                     get: { self.store.pipeline.settings.enableFastDraft },
                     set: { self.store.pipeline.settings.enableFastDraft = $0 }
                 ))
+                Toggle("Automatic Meeting Notes", isOn: Binding(
+                    get: { self.store.pipeline.settings.enableAutomaticMeetingNotes },
+                    set: { self.store.pipeline.settings.enableAutomaticMeetingNotes = $0 }
+                ))
 
                 if self.store.pipeline.settings.enableFastDraft {
                     Menu("Fast Draft Model") {

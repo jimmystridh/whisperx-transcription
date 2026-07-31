@@ -26,6 +26,7 @@ final class NativeTranscriptionStore: ObservableObject {
     private(set) var liveMeetingTranscriber: LiveMeetingTranscriber!
     let modelManager: ModelManager
     let calendarService: MeetingCalendarService
+    private let automaticMeetingNotesCoordinator: AutomaticMeetingNotesCoordinator
 
     private var cancellables = Set<AnyCancellable>()
     private var recordingNotificationReference: TranscriptNoteReference?
@@ -40,9 +41,11 @@ final class NativeTranscriptionStore: ObservableObject {
         let modelManager = ModelManager(paths: paths)
         let pipeline = TranscriptionPipeline(modelManager: modelManager, paths: paths)
         let calendarService = MeetingCalendarService()
+        let automaticMeetingNotesCoordinator = AutomaticMeetingNotesCoordinator(paths: paths)
         self.modelManager = modelManager
         self.pipeline = pipeline
         self.calendarService = calendarService
+        self.automaticMeetingNotesCoordinator = automaticMeetingNotesCoordinator
         let liveAudioBuffer = LiveMeetingAudioBuffer()
         let liveMeetingTranscriber = LiveMeetingTranscriber(
             modelManager: modelManager,
@@ -66,6 +69,16 @@ final class NativeTranscriptionStore: ObservableObject {
         }
         self.pipeline.onHistoryChanged = { [weak self] in
             self?.historyRevision += 1
+        }
+        self.pipeline.onFinalTranscript = { [weak self] transcript in
+            guard let self, self.pipeline.settings.enableAutomaticMeetingNotes else { return }
+            self.automaticMeetingNotesCoordinator.generateIfNeeded(for: transcript)
+        }
+        automaticMeetingNotesCoordinator.onNotesChanged = { [weak self] in
+            self?.historyRevision += 1
+        }
+        automaticMeetingNotesCoordinator.onFailure = { [weak pipeline] message in
+            pipeline?.warning = "Transcript ready, but automatic meeting notes failed: \(message)"
         }
         liveMeetingTranscriber.onDraftChanged = { [weak self] in
             self?.historyRevision += 1

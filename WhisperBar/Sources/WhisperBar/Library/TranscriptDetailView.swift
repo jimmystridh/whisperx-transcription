@@ -19,6 +19,7 @@ struct TranscriptDetailView: View {
     @State private var isNotesVisible: Bool
     @State private var copyConfirmation: String?
     @State private var errorMessage: String?
+    @State private var isGoogleDocsExportPresented = false
     @AppStorage(TranscriptMarkdownOptions.includeTimestampsKey)
     private var markdownIncludesTimestamps = false
     @AppStorage(TranscriptMarkdownOptions.includeSpeakersKey)
@@ -30,7 +31,7 @@ struct TranscriptDetailView: View {
     ) {
         _store = StateObject(wrappedValue: TranscriptDetailStore(transcript: transcript))
         self.onReprocess = onReprocess
-        _isNotesVisible = State(initialValue: transcript.hasManualNotes)
+        _isNotesVisible = State(initialValue: transcript.hasMeetingNotes)
     }
 
     private var visibleSegments: [EditableTranscriptSegment] {
@@ -60,6 +61,9 @@ struct TranscriptDetailView: View {
         .background(Color(nsColor: .windowBackgroundColor))
         .onDisappear {
             self.store.saveNoteNow()
+        }
+        .sheet(isPresented: self.$isGoogleDocsExportPresented) {
+            GoogleDocsExportView(source: self.store.googleDocsExportSource)
         }
         .alert("Couldn’t save the edit", isPresented: Binding(
             get: { self.errorMessage != nil },
@@ -136,6 +140,12 @@ struct TranscriptDetailView: View {
                     .font(.caption)
                     .foregroundStyle(.orange)
             }
+
+            if let generationError = self.store.meetingNotesGenerationError {
+                Label(generationError, systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 14)
@@ -187,6 +197,41 @@ struct TranscriptDetailView: View {
                     Label("Review Speakers", systemImage: "person.wave.2")
                 }
             }
+
+            Menu {
+                ForEach(MeetingNotesLanguage.allCases) { language in
+                    Button("Generate in \(language.displayName)") {
+                        self.generateMeetingNotes(language: language)
+                    }
+                }
+            } label: {
+                if self.store.isGeneratingMeetingNotes {
+                    HStack(spacing: 5) {
+                        ProgressView()
+                            .controlSize(.mini)
+                        Text("Generating Notes…")
+                    }
+                } else {
+                    Label(
+                        self.store.generatedMeetingNotes.isEmpty
+                            ? "Generate Notes"
+                            : "Regenerate Notes",
+                        systemImage: "sparkles"
+                    )
+                }
+            } primaryAction: {
+                self.generateMeetingNotes(language: self.store.defaultMeetingNotesLanguage)
+            }
+            .disabled(!self.store.canGenerateMeetingNotes || self.store.isGeneratingMeetingNotes)
+
+            Button {
+                self.store.saveNoteNow()
+                self.isGoogleDocsExportPresented = true
+            } label: {
+                Label("Google Docs…", systemImage: "doc.badge.plus")
+            }
+            .disabled(self.store.generatedMeetingNotes.isEmpty)
+            .help("Create and optionally share a Google Docs version of the generated notes")
 
             Button {
                 self.store.saveNoteNow()
@@ -333,6 +378,49 @@ struct TranscriptDetailView: View {
     private var notesPane: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
+                Label("Generated Meeting Notes", systemImage: "sparkles")
+                    .font(.headline)
+                Spacer()
+                if let language = self.store.generatedMeetingNotesLanguage {
+                    Text(language.localizedDisplayName)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            if self.store.isGeneratingMeetingNotes {
+                VStack(spacing: 10) {
+                    ProgressView()
+                    Text("Codex is turning the transcript into structured notes…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, minHeight: 130)
+            } else if self.store.generatedMeetingNotes.isEmpty {
+                ContentUnavailableView {
+                    Label("No Generated Notes", systemImage: "sparkles")
+                } description: {
+                    Text("Use Generate Notes above. The transcript language is selected by default.")
+                }
+                .frame(maxWidth: .infinity, minHeight: 130)
+            } else {
+                ScrollView {
+                    MeetingNotesMarkdownView(markdown: self.store.generatedMeetingNotes)
+                        .padding(.vertical, 4)
+                }
+                .frame(minHeight: 130)
+            }
+
+            if let export = self.store.latestGoogleDocsExport {
+                Link(destination: export.documentURL) {
+                    Label("Open Google Docs version", systemImage: "arrow.up.right.square")
+                }
+                .font(.caption)
+            }
+
+            Divider()
+
+            HStack {
                 Label("My Notes", systemImage: "square.and.pencil")
                     .font(.headline)
                 Spacer()
@@ -366,6 +454,7 @@ struct TranscriptDetailView: View {
                 RoundedRectangle(cornerRadius: 10)
                     .stroke(Color.primary.opacity(0.1))
             )
+            .frame(minHeight: 130)
 
             Text("Saved as Markdown beside your transcripts")
                 .font(.caption2)
@@ -400,6 +489,11 @@ struct TranscriptDetailView: View {
     private func cancelEdit() {
         self.editingSegmentID = nil
         self.editingText = ""
+    }
+
+    private func generateMeetingNotes(language: MeetingNotesLanguage) {
+        self.isNotesVisible = true
+        self.store.generateMeetingNotes(language: language)
     }
 
     private func copy(_ content: String, confirmation: String) {

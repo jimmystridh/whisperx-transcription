@@ -29,7 +29,7 @@ enum TranscriptLibraryFilter: String, CaseIterable, Identifiable, Sendable {
     func matches(_ transcript: Transcript) -> Bool {
         switch self {
         case .all: true
-        case .withNotes: transcript.hasManualNotes
+        case .withNotes: transcript.hasMeetingNotes
         case .drafts: transcript.isDraft
         case .failed: !transcript.success
         }

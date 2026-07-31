@@ -266,7 +266,7 @@ private struct TranscriptLibraryRow: View {
                         .labelStyle(.titleAndIcon)
                 }
 
-                if self.transcript.hasManualNotes {
+                if self.transcript.hasMeetingNotes {
                     Text("·")
                     Image(systemName: "note.text")
                         .help("Has meeting notes")

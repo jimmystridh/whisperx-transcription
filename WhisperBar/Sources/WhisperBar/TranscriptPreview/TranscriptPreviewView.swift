@@ -5,6 +5,7 @@ import SwiftUI
 struct TranscriptPreviewView: View {
     @ObservedObject var store: TranscriptPreviewStore
     @State private var searchQuery = ""
+    @State private var isGoogleDocsExportPresented = false
     @AppStorage(TranscriptMarkdownOptions.includeTimestampsKey)
     private var markdownIncludesTimestamps = false
     @AppStorage(TranscriptMarkdownOptions.includeSpeakersKey)
@@ -30,8 +31,47 @@ struct TranscriptPreviewView: View {
         .onDisappear {
             self.store.saveNoteNow()
         }
+        .sheet(isPresented: self.$isGoogleDocsExportPresented) {
+            GoogleDocsExportView(source: self.store.googleDocsExportSource)
+        }
         .toolbar {
             ToolbarItemGroup {
+                Menu {
+                    ForEach(MeetingNotesLanguage.allCases) { language in
+                        Button("Generate in \(language.displayName)") {
+                            self.store.generateMeetingNotes(language: language)
+                        }
+                    }
+                } label: {
+                    if self.store.isGeneratingMeetingNotes {
+                        Label("Generating Notes…", systemImage: "sparkles")
+                    } else {
+                        Label(
+                            self.store.generatedMeetingNotes.isEmpty
+                                ? "Generate Notes"
+                                : "Regenerate Notes",
+                            systemImage: "sparkles"
+                        )
+                    }
+                } primaryAction: {
+                    self.store.generateMeetingNotes(
+                        language: self.store.defaultMeetingNotesLanguage
+                    )
+                }
+                .disabled(
+                    !self.store.canGenerateMeetingNotes
+                        || self.store.isGeneratingMeetingNotes
+                )
+
+                Button {
+                    self.store.saveNoteNow()
+                    self.isGoogleDocsExportPresented = true
+                } label: {
+                    Label("Google Docs…", systemImage: "doc.badge.plus")
+                }
+                .disabled(self.store.generatedMeetingNotes.isEmpty)
+                .help("Create and optionally share a Google Docs version of the generated notes")
+
                 Menu {
                     Toggle("Include Timestamps", isOn: self.$markdownIncludesTimestamps)
                     Toggle("Include Speaker Names", isOn: self.$markdownIncludesSpeakers)
@@ -138,7 +178,10 @@ struct TranscriptPreviewView: View {
                 )
             }
 
-            if let error = self.store.refreshError ?? self.store.noteSaveError {
+            if let error = self.store.meetingNotesGenerationError
+                ?? self.store.refreshError
+                ?? self.store.noteSaveError
+            {
                 Label(error, systemImage: "exclamationmark.triangle")
                     .font(.caption)
                     .foregroundStyle(.orange)
@@ -149,6 +192,53 @@ struct TranscriptPreviewView: View {
 
     private var notesPane: some View {
         VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("Generated Meeting Notes", systemImage: "sparkles")
+                    .font(.headline)
+                Spacer()
+                if let language = self.store.generatedMeetingNotesLanguage {
+                    Text(language.localizedDisplayName)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            if self.store.isGeneratingMeetingNotes {
+                VStack(spacing: 10) {
+                    ProgressView()
+                    Text("Codex is turning the transcript into structured notes…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, minHeight: 150)
+            } else if self.store.generatedMeetingNotes.isEmpty {
+                ContentUnavailableView {
+                    Label("No Generated Notes", systemImage: "sparkles")
+                } description: {
+                    Text(
+                        self.store.isDraft
+                            ? "Notes can be generated after the final transcript is ready."
+                            : "Generate notes in the transcript language, or choose Swedish or English."
+                    )
+                }
+                .frame(maxWidth: .infinity, minHeight: 150)
+            } else {
+                ScrollView {
+                    MeetingNotesMarkdownView(markdown: self.store.generatedMeetingNotes)
+                        .padding(.vertical, 4)
+                }
+                .frame(minHeight: 150)
+            }
+
+            if let export = self.store.latestGoogleDocsExport {
+                Link(destination: export.documentURL) {
+                    Label("Open Google Docs version", systemImage: "arrow.up.right.square")
+                }
+                .font(.caption)
+            }
+
+            Divider()
+
             HStack {
                 Label("My Notes", systemImage: "square.and.pencil")
                     .font(.headline)
@@ -183,6 +273,7 @@ struct TranscriptPreviewView: View {
                 RoundedRectangle(cornerRadius: 10)
                     .stroke(Color.primary.opacity(0.1))
             )
+            .frame(minHeight: 130)
 
             Text("Saved as Markdown beside your transcripts")
                 .font(.caption2)

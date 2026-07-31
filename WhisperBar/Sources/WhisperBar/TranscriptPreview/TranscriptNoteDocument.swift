@@ -46,7 +46,7 @@ struct TranscriptNoteReference: Codable, Equatable, Hashable, Sendable {
 }
 
 struct TranscriptNoteDocument: Codable, Equatable, Sendable {
-    static let currentVersion = 1
+    static let currentVersion = 3
 
     let version: Int
     let documentID: String
@@ -54,6 +54,11 @@ struct TranscriptNoteDocument: Codable, Equatable, Sendable {
     let originalFilename: String
     var title: String
     var notes: String
+    var generatedNotes: String?
+    var generatedNotesLanguage: MeetingNotesLanguage?
+    var generatedAt: Date?
+    var generatedFromTranscriptFingerprint: String?
+    var googleDocsExports: [GoogleDocsExportRecord]?
     var calendarContext: CalendarMeetingContext?
     let createdAt: Date
     var updatedAt: Date
@@ -65,6 +70,11 @@ struct TranscriptNoteDocument: Codable, Equatable, Sendable {
         self.originalFilename = reference.originalFilename
         self.title = reference.baseName
         self.notes = ""
+        self.generatedNotes = nil
+        self.generatedNotesLanguage = nil
+        self.generatedAt = nil
+        self.generatedFromTranscriptFingerprint = nil
+        self.googleDocsExports = []
         self.calendarContext = nil
         self.createdAt = now
         self.updatedAt = now
@@ -142,6 +152,40 @@ struct TranscriptNoteRepository: Sendable {
         return document
     }
 
+    @discardableResult
+    func saveGenerated(
+        reference: TranscriptNoteReference,
+        markdown: String,
+        language: MeetingNotesLanguage,
+        sourceFingerprint: String,
+        now: Date = Date()
+    ) throws -> TranscriptNoteDocument {
+        var document = try self.load(reference: reference)
+        document.generatedNotes = MeetingNotesMarkdown.standalone(markdown)
+        document.generatedNotesLanguage = language
+        document.generatedAt = now
+        document.generatedFromTranscriptFingerprint = sourceFingerprint
+        document.updatedAt = now
+        try self.write(document, reference: reference)
+        return document
+    }
+
+    @discardableResult
+    func saveGoogleDocsExport(
+        reference: TranscriptNoteReference,
+        record: GoogleDocsExportRecord,
+        now: Date = Date()
+    ) throws -> TranscriptNoteDocument {
+        var document = try self.load(reference: reference)
+        var exports = document.googleDocsExports ?? []
+        exports.removeAll { $0.documentID == record.documentID }
+        exports.append(record)
+        document.googleDocsExports = exports
+        document.updatedAt = now
+        try self.write(document, reference: reference)
+        return document
+    }
+
     func metadataURL(baseName: String) -> URL {
         self.paths.transcriptNotes.appendingPathComponent("\(baseName).note.json")
     }
@@ -194,6 +238,26 @@ struct TranscriptNoteRepository: Sendable {
                 output += "- **Invitees:** \(invitees.map(\.displayName).joined(separator: ", "))\n"
             }
             output += "\n"
+        }
+        if let generatedNotes = document.generatedNotes?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+            !generatedNotes.isEmpty
+        {
+            let language = document.generatedNotesLanguage?.localizedDisplayName ?? ""
+            output += "## Generated meeting notes"
+            if !language.isEmpty {
+                output += " (\(language))"
+            }
+            output += "\n\n"
+            if let generatedAt = document.generatedAt {
+                output += "_Generated \(generatedAt.formatted(date: .abbreviated, time: .shortened)) with Codex._\n\n"
+            }
+            output += MeetingNotesMarkdown.embedded(generatedNotes)
+            output += "\n\n"
+        }
+        if let latestExport = document.googleDocsExports?.last {
+            output += "> [Open Google Docs version](\(latestExport.documentURL.absoluteString))"
+            output += " · \(latestExport.accountEmail)\n\n"
         }
         output += "## My notes\n\n"
         output += document.notes

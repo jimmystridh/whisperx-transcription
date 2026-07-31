@@ -76,6 +76,7 @@ enum TranscriptReprocessingError: LocalizedError {
 struct PipelineSettings: Codable, Sendable {
     var enableDiarization = true
     var enableFastDraft = true
+    var enableAutomaticMeetingNotes = true
     var outputFormats = Set(OutputFormat.allCases)
     var numberOfSpeakers: Int?
     var computeDevice = ComputeDevice.automatic
@@ -89,6 +90,7 @@ struct PipelineSettings: Codable, Sendable {
     enum CodingKeys: String, CodingKey {
         case enableDiarization
         case enableFastDraft
+        case enableAutomaticMeetingNotes
         case outputFormats
         case numberOfSpeakers
         case computeDevice
@@ -109,6 +111,10 @@ struct PipelineSettings: Codable, Sendable {
         self.enableFastDraft = try container.decodeIfPresent(
             Bool.self,
             forKey: .enableFastDraft
+        ) ?? true
+        self.enableAutomaticMeetingNotes = try container.decodeIfPresent(
+            Bool.self,
+            forKey: .enableAutomaticMeetingNotes
         ) ?? true
         self.outputFormats = try container.decodeIfPresent(
             Set<OutputFormat>.self,
@@ -158,6 +164,7 @@ final class TranscriptionPipeline: ObservableObject {
 
     var onFileFinished: ((_ url: URL, _ success: Bool) -> Void)?
     var onHistoryChanged: (() -> Void)?
+    var onFinalTranscript: ((Transcript) -> Void)?
 
     private let engine: any NativeTranscriptionEngine
     private let diarizationEngine: DiarizationEngine
@@ -574,7 +581,7 @@ final class TranscriptionPipeline: ObservableObject {
             baseName: baseName,
             formats: outputFormats
         )
-        try self.updateHistory(
+        let finalTranscript = try self.updateHistory(
             id: historyID,
             result: result,
             sourceURL: historySourceURL,
@@ -585,6 +592,7 @@ final class TranscriptionPipeline: ObservableObject {
         self.lastResult = result
         self.error = nil
         self.onHistoryChanged?()
+        self.onFinalTranscript?(finalTranscript)
         if !preservesSource {
             try self.handlePostTranscription(sourceURL: url)
         }
@@ -865,6 +873,7 @@ final class TranscriptionPipeline: ObservableObject {
         try FileManager.default.moveItem(at: sourceURL, to: destination)
     }
 
+    @discardableResult
     private func updateHistory(
         id: String,
         result: AppTranscriptionResult?,
@@ -872,7 +881,7 @@ final class TranscriptionPipeline: ObservableObject {
         outputPath: URL?,
         success: Bool,
         error: String?
-    ) throws {
+    ) throws -> Transcript {
         let transcript = Transcript(
             id: id,
             originalFilename: sourceURL.lastPathComponent,
@@ -912,6 +921,7 @@ final class TranscriptionPipeline: ObservableObject {
                 self.warning = "Transcript ready, but its meeting note could not be created: \(error.localizedDescription)"
             }
         }
+        return transcript
     }
 
     @discardableResult
