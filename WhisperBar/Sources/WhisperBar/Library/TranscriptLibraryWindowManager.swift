@@ -1,0 +1,48 @@
+import AppKit
+import SwiftUI
+
+@MainActor
+final class TranscriptLibraryWindowManager {
+    static let shared = TranscriptLibraryWindowManager()
+
+    private var windowController: NSWindowController?
+    private var historyStore: HistoryStore?
+    private let selection = TranscriptLibrarySelection()
+
+    func open(selecting transcript: Transcript? = nil) {
+        if let transcript {
+            self.selection.selectedID = transcript.id
+        }
+
+        if let windowController {
+            windowController.showWindow(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+
+        let historyStore = self.historyStore ?? HistoryStore()
+        self.historyStore = historyStore
+
+        let window = NSWindow(
+            contentViewController: NSHostingController(
+                rootView: TranscriptLibraryView(
+                    historyStore: historyStore,
+                    selection: self.selection,
+                    pipeline: NativeTranscriptionStore.shared.pipeline
+                )
+            )
+        )
+        window.title = "Transcript Library"
+        window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
+        window.minSize = NSSize(width: 980, height: 620)
+        window.setContentSize(NSSize(width: 1240, height: 780))
+        window.center()
+        window.isReleasedWhenClosed = false
+        window.setFrameAutosaveName("TranscriptLibraryWindow")
+
+        let windowController = NSWindowController(window: window)
+        self.windowController = windowController
+        windowController.showWindow(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+}

@@ -1,0 +1,365 @@
+import Foundation
+import Testing
+
+@testable import WhisperBar
+
+@Suite(.serialized)
+@MainActor
+struct TranscriptLibraryTests {
+    // MARK: Filtering and search
+
+    @Test
+    func filtersByQueryAcrossTitleFilenameAndNotes() {
+        let transcripts = [
+            Self.makeTranscript(id: "1", filename: "standup-monday.m4a", customTitle: "Sprint planning"),
+            Self.makeTranscript(id: "2", filename: "retro.m4a", notes: "Discussed offline workflows"),
+            Self.makeTranscript(id: "3", filename: "all-hands.m4a"),
+        ]
+
+        let byTitle = TranscriptLibraryOrganizer.apply(transcripts, query: "sprint", filter: .all)
+        #expect(byTitle.map(\.id) == ["1"])
+
+        let byFilename = TranscriptLibraryOrganizer.apply(transcripts, query: "standup", filter: .all)
+        #expect(byFilename.map(\.id) == ["1"])
+
+        let byNotes = TranscriptLibraryOrganizer.apply(transcripts, query: "offline", filter: .all)
+        #expect(byNotes.map(\.id) == ["2"])
+
+        let noMatch = TranscriptLibraryOrganizer.apply(transcripts, query: "quarterly", filter: .all)
+        #expect(noMatch.isEmpty)
+    }
+
+    @Test
+    func filterChipsNarrowByPhaseNotesAndFailure() {
+        let transcripts = [
+            Self.makeTranscript(id: "final", filename: "a.m4a"),
+            Self.makeTranscript(id: "draft", filename: "b.m4a", phase: .draft),
+            Self.makeTranscript(id: "noted", filename: "c.m4a", notes: "Follow up with Sam"),
+            Self.makeTranscript(id: "failed", filename: "d.m4a", success: false),
+        ]
+
+        #expect(TranscriptLibraryOrganizer.apply(transcripts, query: "", filter: .all).count == 4)
+        #expect(
+            TranscriptLibraryOrganizer.apply(transcripts, query: "", filter: .drafts)
+                .map(\.id) == ["draft"]
+        )
+        #expect(
+            TranscriptLibraryOrganizer.apply(transcripts, query: "", filter: .withNotes)
+                .map(\.id) == ["noted"]
+        )
+        #expect(
+            TranscriptLibraryOrganizer.apply(transcripts, query: "", filter: .failed)
+                .map(\.id) == ["failed"]
+        )
+    }
+
+    // MARK: Date sections
+
+    @Test
+    func groupsTranscriptsIntoRelativeDateSections() throws {
+        var calendar = Calendar(identifier: .iso8601)
+        calendar.timeZone = try #require(TimeZone(identifier: "UTC"))
+        let now = try #require(ISO8601DateFormatter().date(from: "2026-07-16T12:00:00Z"))
+
+        let transcripts = [
+            Self.makeTranscript(id: "today", filename: "a.m4a", completedAt: "2026-07-16T08:00:00Z"),
+            Self.makeTranscript(id: "yesterday", filename: "b.m4a", completedAt: "2026-07-15T08:00:00Z"),
+            Self.makeTranscript(id: "week", filename: "c.m4a", completedAt: "2026-07-13T08:00:00Z"),
+            Self.makeTranscript(id: "month", filename: "d.m4a", completedAt: "2026-07-01T08:00:00Z"),
+            Self.makeTranscript(id: "may", filename: "e.m4a", completedAt: "2026-05-15T08:00:00Z"),
+            Self.makeTranscript(id: "lastYear", filename: "f.m4a", completedAt: "2025-12-30T08:00:00Z"),
+        ]
+
+        let sections = TranscriptLibraryOrganizer.sections(
+            from: transcripts,
+            now: now,
+            calendar: calendar
+        )
+
+        let monthFormatter = DateFormatter()
+        monthFormatter.calendar = calendar
+        monthFormatter.timeZone = calendar.timeZone
+        monthFormatter.dateFormat = "MMMM"
+        let mayTitle = monthFormatter.string(
+            from: try #require(transcripts[4].completedDate)
+        )
+        monthFormatter.dateFormat = "MMMM yyyy"
+        let decemberTitle = monthFormatter.string(
+            from: try #require(transcripts[5].completedDate)
+        )
+
+        #expect(sections.map(\.title) == [
+            "Today", "Yesterday", "This Week", "This Month", mayTitle, decemberTitle,
+        ])
+        #expect(sections.map { $0.transcripts.map(\.id) } == [
+            ["today"], ["yesterday"], ["week"], ["month"], ["may"], ["lastYear"],
+        ])
+    }
+
+    @Test
+    func summarizesCountAndTotalDuration() {
+        let transcripts = [
+            Self.makeTranscript(id: "1", filename: "a.m4a", durationSeconds: 3700),
+            Self.makeTranscript(id: "2", filename: "b.m4a", durationSeconds: 500),
+        ]
+        #expect(
+            TranscriptLibraryOrganizer.summary(of: transcripts)
+                == "2 transcripts · 1h 10m recorded"
+        )
+        #expect(
+            TranscriptLibraryOrganizer.summary(of: [transcripts[1]])
+                == "1 transcript · 8m recorded"
+        )
+    }
+
+    // MARK: Segment editing
+
+    @Test
+    func editsSegmentTextAndRegeneratesEveryFormat() throws {
+        let (root, paths) = try Self.temporaryPaths()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let transcript = try Self.writeTranscriptFixture(paths: paths, baseName: "weekly-sync")
+
+        let store = TranscriptDetailStore(transcript: transcript, paths: paths)
+        #expect(store.canEditSegments)
+        #expect(store.segments.count == 2)
+
+        try store.updateSegment(id: 0, text: "  Hello there, everyone.  ")
+        #expect(store.segments[0].text == "Hello there, everyone.")
+        #expect(store.segments[0].speaker == "SPEAKER_00")
+
+        let jsonURL = paths.transcripts.appendingPathComponent("formats/weekly-sync.json")
+        let json = try String(contentsOf: jsonURL, encoding: .utf8)
+        #expect(json.contains("Hello there, everyone."))
+        #expect(!json.contains("Original opening line"))
+
+        let txt = try String(
+            contentsOf: paths.transcripts.appendingPathComponent("weekly-sync.txt"),
+            encoding: .utf8
+        )
+        #expect(txt.contains("[SPEAKER_00] Hello there, everyone."))
+        #expect(txt.contains("[SPEAKER_01] Second line stays"))
+
+        let srt = try String(
+            contentsOf: paths.transcripts.appendingPathComponent("formats/weekly-sync.srt"),
+            encoding: .utf8
+        )
+        #expect(srt.contains("Hello there, everyone."))
+    }
+
+    @Test
+    func editsTranscriptsThatHaveNoSpeakerLabels() throws {
+        let (root, paths) = try Self.temporaryPaths()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let transcript = try Self.writeTranscriptFixture(
+            paths: paths,
+            baseName: "voice-memo",
+            includeSpeakers: false
+        )
+
+        let store = TranscriptDetailStore(transcript: transcript, paths: paths)
+        #expect(store.canEditSegments)
+        #expect(store.orderedSpeakers.isEmpty)
+
+        try store.updateSegment(id: 1, text: "A corrected second line")
+        #expect(store.segments[1].text == "A corrected second line")
+
+        let txt = try String(
+            contentsOf: paths.transcripts.appendingPathComponent("voice-memo.txt"),
+            encoding: .utf8
+        )
+        #expect(txt.contains("A corrected second line"))
+        #expect(!txt.contains("[SPEAKER"))
+    }
+
+    @Test
+    func rejectsEmptyEditsAndUnknownSegments() throws {
+        let (root, paths) = try Self.temporaryPaths()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let transcript = try Self.writeTranscriptFixture(paths: paths, baseName: "guarded")
+        let store = TranscriptDetailStore(transcript: transcript, paths: paths)
+
+        #expect(throws: TranscriptEditError.self) {
+            try store.updateSegment(id: 0, text: "   ")
+        }
+        #expect(throws: TranscriptEditError.self) {
+            try store.updateSegment(id: 99, text: "Valid text")
+        }
+        #expect(store.segments[0].text == "Original opening line")
+    }
+
+    @Test
+    func disablesEditingForLiveDrafts() throws {
+        let (root, paths) = try Self.temporaryPaths()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let transcript = try Self.writeTranscriptFixture(
+            paths: paths,
+            baseName: "in-progress",
+            phase: .draft
+        )
+
+        let store = TranscriptDetailStore(transcript: transcript, paths: paths)
+        #expect(store.isDraft)
+        #expect(!store.canEditSegments)
+    }
+
+    // MARK: Markdown copy
+
+    @Test
+    func rendersMarkdownLinesForEveryOptionCombination() {
+        let render = { (options: TranscriptMarkdownOptions) in
+            TranscriptMarkdown.line(
+                timestamp: "0:12",
+                speaker: "Jimmy",
+                text: "Hello everyone",
+                options: options
+            )
+        }
+
+        #expect(render(.default) == "**Jimmy:** Hello everyone")
+        #expect(
+            render(.init(includeTimestamps: true, includeSpeakers: true))
+                == "**0:12 — Jimmy:** Hello everyone"
+        )
+        #expect(
+            render(.init(includeTimestamps: true, includeSpeakers: false))
+                == "**0:12** Hello everyone"
+        )
+        #expect(
+            render(.init(includeTimestamps: false, includeSpeakers: false))
+                == "Hello everyone"
+        )
+
+        let speakerless = TranscriptMarkdown.line(
+            timestamp: "0:12",
+            speaker: nil,
+            text: "Hello everyone",
+            options: .default
+        )
+        #expect(speakerless == "Hello everyone")
+    }
+
+    @Test
+    func combinedMarkdownOmitsTimestampsByDefault() throws {
+        let (root, paths) = try Self.temporaryPaths()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let transcript = try Self.writeTranscriptFixture(paths: paths, baseName: "markdown")
+        let store = TranscriptDetailStore(transcript: transcript, paths: paths)
+
+        let markdown = store.combinedMarkdown()
+        #expect(markdown.contains("**SPEAKER_00:** Original opening line"))
+        #expect(!markdown.contains("**0:00"))
+
+        let bare = store.combinedMarkdown(
+            options: .init(includeTimestamps: false, includeSpeakers: false)
+        )
+        #expect(bare.contains("\nOriginal opening line"))
+        #expect(!bare.contains("SPEAKER_00"))
+
+        let full = store.combinedMarkdown(
+            options: .init(includeTimestamps: true, includeSpeakers: true)
+        )
+        #expect(full.contains("**0:00 — SPEAKER_00:** Original opening line"))
+    }
+
+    // MARK: Helpers
+
+    private static func makeTranscript(
+        id: String,
+        filename: String,
+        completedAt: String = "2026-07-16T08:00:00Z",
+        durationSeconds: Double = 60,
+        speakerCount: Int = 0,
+        success: Bool = true,
+        phase: TranscriptPhase = .final,
+        customTitle: String? = nil,
+        notes: String = ""
+    ) -> Transcript {
+        Transcript(
+            id: id,
+            originalFilename: filename,
+            transcriptPath: "/tmp/\(filename).txt",
+            completedAt: completedAt,
+            durationSeconds: durationSeconds,
+            language: "en",
+            speakerCount: speakerCount,
+            success: success,
+            error: nil,
+            transcriptPhase: phase,
+            customTitle: customTitle,
+            manualNotes: notes
+        )
+    }
+
+    private static func temporaryPaths() throws -> (URL, AppPaths) {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let paths = AppPaths(
+            projectRoot: root,
+            appSupport: root.appendingPathComponent("support", isDirectory: true),
+            stateDirectory: root.appendingPathComponent("state", isDirectory: true)
+        )
+        try paths.createRuntimeDirectories()
+        return (root, paths)
+    }
+
+    private static func writeTranscriptFixture(
+        paths: AppPaths,
+        baseName: String,
+        includeSpeakers: Bool = true,
+        phase: TranscriptPhase = .final
+    ) throws -> Transcript {
+        let formatsDirectory = paths.transcripts.appendingPathComponent("formats", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: formatsDirectory,
+            withIntermediateDirectories: true
+        )
+
+        let speaker0 = includeSpeakers ? "\"speaker\": \"SPEAKER_00\"," : ""
+        let speaker1 = includeSpeakers ? "\"speaker\": \"SPEAKER_01\"," : ""
+        let json = """
+        {
+          "language": "en",
+          "modelName": "openai_whisper-base",
+          "audioDuration": 4,
+          "processingTime": 1,
+          "transcriptPhase": "\(phase.rawValue)",
+          "segments": [
+            {"start": 0, "end": 2, \(speaker0) "text": "Original opening line"},
+            {"start": 2, "end": 4, \(speaker1) "text": "Second line stays"}
+          ]
+        }
+        """
+        try json.write(
+            to: formatsDirectory.appendingPathComponent("\(baseName).json"),
+            atomically: true,
+            encoding: .utf8
+        )
+
+        let prefix0 = includeSpeakers ? "[SPEAKER_00] " : ""
+        let prefix1 = includeSpeakers ? "[SPEAKER_01] " : ""
+        try "\(prefix0)Original opening line\n\(prefix1)Second line stays\n".write(
+            to: paths.transcripts.appendingPathComponent("\(baseName).txt"),
+            atomically: true,
+            encoding: .utf8
+        )
+        try "1\n00:00:00,000 --> 00:00:02,000\n\(prefix0)Original opening line\n\n".write(
+            to: formatsDirectory.appendingPathComponent("\(baseName).srt"),
+            atomically: true,
+            encoding: .utf8
+        )
+
+        return Transcript(
+            id: baseName,
+            originalFilename: "\(baseName).m4a",
+            transcriptPath: paths.transcripts.appendingPathComponent("\(baseName).txt").path,
+            completedAt: "2026-07-16T08:00:00Z",
+            durationSeconds: 4,
+            language: "en",
+            speakerCount: includeSpeakers ? 2 : 0,
+            success: true,
+            error: nil,
+            transcriptPhase: phase
+        )
+    }
+}

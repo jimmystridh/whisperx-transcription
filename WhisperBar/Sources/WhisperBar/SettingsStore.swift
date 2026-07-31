@@ -16,6 +16,10 @@ final class SettingsStore: ObservableObject {
 
     @AppStorage("debugMenuEnabled") var debugMenuEnabled: Bool = false
 
+    @AppStorage("meetingNagEnabled") var meetingNagEnabled: Bool = true
+
+    @AppStorage("meetingNagLeadMinutes") var meetingNagLeadMinutes: Int = 1
+
     init() {
         LaunchAtLoginManager.setEnabled(self.launchAtLogin)
     }

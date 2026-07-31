@@ -336,10 +336,14 @@ class TranscriptionHandler(FileSystemEventHandler):
             console.print(f"🚀 Running: [dim]{' '.join(cmd)}[/dim]")
             console.print()  # Add some spacing before transcribe.py output
 
+            # Scale timeout based on file size (rough estimate: 1 hour per 100MB, minimum 2 hours)
+            file_size_mb = file_path.stat().st_size / (1024 * 1024)
+            timeout_seconds = max(7200, int(file_size_mb / 100 * 3600 * 2))
+
             # Run transcription with timeout (let transcribe.py handle all progress display)
             result = subprocess.run(
                 cmd,
-                timeout=7200,  # 2 hour timeout for large files
+                timeout=timeout_seconds,
                 capture_output=False,
             )
 

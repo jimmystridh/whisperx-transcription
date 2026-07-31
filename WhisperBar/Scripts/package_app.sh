@@ -17,22 +17,8 @@ rm -rf "$APP_BUNDLE"
 # Create bundle structure
 mkdir -p "$APP_BUNDLE/Contents/MacOS"
 mkdir -p "$APP_BUNDLE/Contents/Resources"
-mkdir -p "$APP_BUNDLE/Contents/Frameworks"
 
-# Copy binary
 cp ".build/release/$APP_NAME" "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
-
-# Find and copy Sparkle framework
-SPARKLE_PATH=$(find .build -name "Sparkle.framework" -type d 2>/dev/null | head -1)
-if [ -n "$SPARKLE_PATH" ]; then
-    echo "Copying Sparkle framework from $SPARKLE_PATH..."
-    cp -R "$SPARKLE_PATH" "$APP_BUNDLE/Contents/Frameworks/"
-
-    # Fix rpath for Sparkle
-    install_name_tool -add_rpath "@executable_path/../Frameworks" "$APP_BUNDLE/Contents/MacOS/$APP_NAME" 2>/dev/null || true
-else
-    echo "Warning: Sparkle.framework not found in build directory"
-fi
 
 # Create Info.plist
 cat > "$APP_BUNDLE/Contents/Info.plist" << 'EOF'
@@ -58,18 +44,28 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << 'EOF'
     <string>14.0</string>
     <key>LSUIElement</key>
     <true/>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>WhisperBar records your microphone together with meeting audio for transcription.</string>
+    <key>NSCalendarsFullAccessUsageDescription</key>
+    <string>WhisperBar reads your calendar to identify recorded meetings and attach their title, organizer, and invitees to your meeting notes.</string>
+    <key>NSCalendarsUsageDescription</key>
+    <string>WhisperBar reads your calendar to identify recorded meetings and attach their title, organizer, and invitees to your meeting notes.</string>
     <key>NSHumanReadableCopyright</key>
-    <string>Copyright © 2024</string>
-    <key>SUPublicEDKey</key>
-    <string></string>
-    <key>SUFeedURL</key>
-    <string></string>
+    <string>Copyright © 2026</string>
 </dict>
 </plist>
 EOF
 
-# Create PkgInfo
 echo -n "APPL????" > "$APP_BUNDLE/Contents/PkgInfo"
+
+SIGNING_IDENTITY="${WHISPERBAR_SIGNING_IDENTITY:-$(
+    security find-identity -v -p codesigning 2>/dev/null \
+        | awk '/Apple Development|Developer ID Application/ { print $2; exit }'
+)}"
+SIGNING_IDENTITY="${SIGNING_IDENTITY:--}"
+
+echo "Signing with identity: $SIGNING_IDENTITY"
+codesign --force --deep --timestamp=none --sign "$SIGNING_IDENTITY" "$APP_BUNDLE"
 
 echo "App bundle created at: $APP_BUNDLE"
 echo ""

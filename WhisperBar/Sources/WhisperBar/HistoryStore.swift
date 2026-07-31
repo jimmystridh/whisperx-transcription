@@ -1,100 +1,50 @@
-import Combine
 import Foundation
 
 @MainActor
 final class HistoryStore: ObservableObject {
     @Published var transcripts: [Transcript] = []
     @Published var isLoading = false
-
-    private let connection: DaemonConnection
-    private var eventTask: Task<Void, Never>?
-    private var filePollingTask: Task<Void, Never>?
+    @Published var error: String?
 
     let transcriptsFolder: URL
     let incomingFolder: URL
 
-    init(connection: DaemonConnection) {
-        self.connection = connection
+    private let historyFile: URL
+    private let noteRepository: TranscriptNoteRepository
+    private var pollingTask: Task<Void, Never>?
 
-        // Default folders - can be customized
-        let homeDir = FileManager.default.homeDirectoryForCurrentUser
-        self.transcriptsFolder = homeDir
-            .appendingPathComponent("Documents/whisperx-transcription/transcripts")
-        self.incomingFolder = homeDir
-            .appendingPathComponent("Documents/whisperx-transcription/incoming")
+    init(paths: AppPaths = .live) {
+        self.transcriptsFolder = paths.transcripts
+        self.incomingFolder = paths.incoming
+        self.historyFile = paths.historyFile
+        self.noteRepository = TranscriptNoteRepository(paths: paths)
 
-        self.startListening()
         Task { await self.loadHistory() }
-    }
-
-    private func startListening() {
-        self.eventTask = Task {
-            for await event in self.connection.events {
-                await MainActor.run {
-                    self.handleEvent(event)
-                }
+        self.pollingTask = Task { @MainActor [weak self] in
+            while let self, !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(3))
+                guard !Task.isCancelled else { return }
+                await self.loadHistory()
             }
-        }
-
-        // Poll history file periodically
-        self.filePollingTask = Task {
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(10))
-                await self.loadHistoryFromFile()
-            }
-        }
-    }
-
-    private func handleEvent(_ event: DaemonEvent) {
-        switch event.event {
-        case "state":
-            if let history = event.history {
-                self.transcripts = history
-                    .sorted { ($0.completedDate ?? .distantPast) > ($1.completedDate ?? .distantPast) }
-            }
-
-        case "history":
-            if let transcripts = event.transcripts {
-                self.transcripts = transcripts
-                    .sorted { ($0.completedDate ?? .distantPast) > ($1.completedDate ?? .distantPast) }
-            }
-
-        case "completed":
-            // A new transcript was completed - reload history
-            Task { await self.loadHistory() }
-
-        default:
-            break
         }
     }
 
     func loadHistory() async {
-        await self.connection.sendCommand(["command": "history"])
-        // Also load from file as backup
-        await self.loadHistoryFromFile()
-    }
-
-    private func loadHistoryFromFile() async {
-        let historyFile = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".whisperx/history.json")
-
-        guard FileManager.default.fileExists(atPath: historyFile.path) else { return }
+        guard FileManager.default.fileExists(atPath: self.historyFile.path) else {
+            self.transcripts = []
+            self.error = nil
+            return
+        }
 
         do {
-            let data = try Data(contentsOf: historyFile)
+            let data = try Data(contentsOf: self.historyFile)
             let decoded = try JSONDecoder().decode([String: [Transcript]].self, from: data)
-
-            await MainActor.run {
-                if let transcripts = decoded["transcripts"] {
-                    // Merge with existing, preferring file data for completeness
-                    let existingIds = Set(self.transcripts.map(\.id))
-                    let newTranscripts = transcripts.filter { !existingIds.contains($0.id) }
-                    self.transcripts = (self.transcripts + newTranscripts)
-                        .sorted { ($0.completedDate ?? .distantPast) > ($1.completedDate ?? .distantPast) }
-                }
-            }
+            self.transcripts = (decoded["transcripts"] ?? [])
+                .map(self.addingNoteMetadata)
+                .sorted { ($0.completedDate ?? .distantPast) > ($1.completedDate ?? .distantPast) }
+            self.error = nil
         } catch {
-            // History file unreadable
+            self.error = "Could not read transcript history: \(error.localizedDescription)"
         }
     }
 
@@ -105,7 +55,21 @@ final class HistoryStore: ObservableObject {
     }
 
     deinit {
-        self.eventTask?.cancel()
-        self.filePollingTask?.cancel()
+        self.pollingTask?.cancel()
+    }
+
+    private func addingNoteMetadata(to transcript: Transcript) -> Transcript {
+        let baseName = URL(fileURLWithPath: transcript.transcriptPath)
+            .deletingPathExtension()
+            .lastPathComponent
+        guard !baseName.isEmpty,
+              let note = self.noteRepository.loadIfExists(baseName: baseName)
+        else {
+            return transcript
+        }
+        return transcript.applying(
+            note: note,
+            markdownURL: self.noteRepository.markdownURL(baseName: baseName)
+        )
     }
 }

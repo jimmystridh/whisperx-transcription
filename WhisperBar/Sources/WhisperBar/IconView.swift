@@ -4,11 +4,12 @@ import SwiftUI
 struct IconView: View {
     let status: TranscriptionStatus
     let progress: Double
-    let stage: String?
+    let showProgress: Bool
 
     private var stableKey: String {
         switch self.status {
         case .idle: "idle"
+        case .recordingMeeting: "recording-meeting"
         case let .transcribing(_, currentStage): "transcribing-\(currentStage)"
         case .error: "error"
         case .disconnected: "disconnected"
@@ -16,24 +17,37 @@ struct IconView: View {
     }
 
     var body: some View {
-        Group {
-            switch self.status {
-            case .idle:
-                Image(systemName: "waveform")
-                    .symbolRenderingMode(.hierarchical)
+        HStack(spacing: 3) {
+            Group {
+                switch self.status {
+                case .idle:
+                    Image(systemName: "waveform")
+                        .symbolRenderingMode(.hierarchical)
 
-            case let .transcribing(_, currentStage):
-                self.iconForStage(currentStage)
+                case .recordingMeeting:
+                    Image(systemName: "record.circle.fill")
+                        .foregroundStyle(.red)
+                        .symbolEffect(.pulse)
 
-            case .error:
-                Image(systemName: "waveform.badge.exclamationmark")
-                    .symbolRenderingMode(.hierarchical)
-                    .foregroundStyle(.red)
+                case let .transcribing(_, currentStage):
+                    self.iconForStage(currentStage)
 
-            case .disconnected:
-                Image(systemName: "waveform.slash")
-                    .symbolRenderingMode(.hierarchical)
-                    .foregroundStyle(.secondary)
+                case .error:
+                    Image(systemName: "waveform.badge.exclamationmark")
+                        .symbolRenderingMode(.hierarchical)
+                        .foregroundStyle(.red)
+
+                case .disconnected:
+                    Image(systemName: "waveform.slash")
+                        .symbolRenderingMode(.hierarchical)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            if case .transcribing = self.status, self.showProgress {
+                Text("\(Int(self.progress))%")
+                    .font(.caption2)
+                    .monospacedDigit()
             }
         }
         .imageScale(.medium)
@@ -42,8 +56,11 @@ struct IconView: View {
 
     @ViewBuilder
     private func iconForStage(_ stage: String) -> some View {
-        // Keep all icons waveform-based for consistency
         switch stage {
+        case "draft", "draft_ready":
+            Image(systemName: "bolt.waveform")
+                .symbolEffect(.variableColor.iterative)
+
         case "loading":
             Image(systemName: "waveform.path.ecg")
                 .symbolEffect(.pulse)
@@ -79,7 +96,6 @@ struct IconView: View {
     }
 }
 
-// Custom icon renderer for more detailed progress display (optional)
 enum IconRenderer {
     static func makeIcon(
         status: TranscriptionStatus,
@@ -93,7 +109,6 @@ enum IconRenderer {
         let trackColor = NSColor.labelColor.withAlphaComponent(stale ? 0.35 : 0.5)
         let fillColor = NSColor.labelColor.withAlphaComponent(stale ? 0.55 : 1.0)
 
-        // Draw waveform bars
         let barCount = 5
         let barWidth: CGFloat = 2
         let spacing: CGFloat = 1.5
@@ -116,8 +131,11 @@ enum IconRenderer {
                 trackColor.setFill()
                 barPath.fill()
 
+            case .recordingMeeting:
+                NSColor.systemRed.setFill()
+                barPath.fill()
+
             case .transcribing:
-                // Fill based on progress
                 let progressFill = progress / 100.0
                 trackColor.setFill()
                 barPath.fill()

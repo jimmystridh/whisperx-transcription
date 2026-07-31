@@ -6,9 +6,19 @@ let package = Package(
     platforms: [
         .macOS(.v14),
     ],
+    products: [
+        .executable(name: "WhisperBar", targets: ["WhisperBar"]),
+    ],
+    dependencies: [
+        .package(url: "https://github.com/argmaxinc/argmax-oss-swift.git", exact: "1.0.0"),
+    ],
     targets: [
         .executableTarget(
             name: "WhisperBar",
+            dependencies: [
+                .product(name: "WhisperKit", package: "argmax-oss-swift"),
+                .product(name: "SpeakerKit", package: "argmax-oss-swift"),
+            ],
             path: "Sources/WhisperBar",
             swiftSettings: [
                 .enableUpcomingFeature("StrictConcurrency"),

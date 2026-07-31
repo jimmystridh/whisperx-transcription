@@ -1,0 +1,521 @@
+import AppKit
+import SwiftUI
+
+enum SpeakerPalette {
+    static let colors: [Color] = [.blue, .green, .orange, .purple, .pink, .teal, .indigo, .brown]
+
+    static func color(at index: Int) -> Color {
+        self.colors[index % self.colors.count]
+    }
+}
+
+@MainActor
+struct TranscriptDetailView: View {
+    @StateObject private var store: TranscriptDetailStore
+    let onReprocess: (Transcript) -> Void
+    @State private var searchQuery = ""
+    @State private var editingSegmentID: Int?
+    @State private var editingText = ""
+    @State private var isNotesVisible: Bool
+    @State private var copyConfirmation: String?
+    @State private var errorMessage: String?
+    @AppStorage(TranscriptMarkdownOptions.includeTimestampsKey)
+    private var markdownIncludesTimestamps = false
+    @AppStorage(TranscriptMarkdownOptions.includeSpeakersKey)
+    private var markdownIncludesSpeakers = true
+
+    init(
+        transcript: Transcript,
+        onReprocess: @escaping (Transcript) -> Void
+    ) {
+        _store = StateObject(wrappedValue: TranscriptDetailStore(transcript: transcript))
+        self.onReprocess = onReprocess
+        _isNotesVisible = State(initialValue: transcript.hasManualNotes)
+    }
+
+    private var visibleSegments: [EditableTranscriptSegment] {
+        self.store.segments(matching: self.searchQuery)
+    }
+
+    private var markdownOptions: TranscriptMarkdownOptions {
+        TranscriptMarkdownOptions(
+            includeTimestamps: self.markdownIncludesTimestamps,
+            includeSpeakers: self.markdownIncludesSpeakers
+        )
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            self.header
+            Divider()
+            HSplitView {
+                self.transcriptPane
+                    .frame(minWidth: 460, maxWidth: .infinity, maxHeight: .infinity)
+                if self.isNotesVisible {
+                    self.notesPane
+                        .frame(minWidth: 260, idealWidth: 320, maxWidth: 460)
+                }
+            }
+        }
+        .background(Color(nsColor: .windowBackgroundColor))
+        .onDisappear {
+            self.store.saveNoteNow()
+        }
+        .alert("Couldn’t save the edit", isPresented: Binding(
+            get: { self.errorMessage != nil },
+            set: { if !$0 { self.errorMessage = nil } }
+        )) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(self.errorMessage ?? "Unknown error")
+        }
+    }
+
+    // MARK: Header
+
+    private var header: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline) {
+                TextField(
+                    "Transcript title",
+                    text: Binding(
+                        get: { self.store.title },
+                        set: { self.store.setTitle($0) }
+                    )
+                )
+                .textFieldStyle(.plain)
+                .font(.title2.weight(.semibold))
+                .lineLimit(1)
+
+                Spacer()
+
+                self.phaseBadge
+            }
+
+            HStack(spacing: 12) {
+                if let date = self.store.transcript.completedDate {
+                    Label(
+                        date.formatted(date: .abbreviated, time: .shortened),
+                        systemImage: "calendar"
+                    )
+                }
+                Label(self.store.transcript.formattedDuration, systemImage: "clock")
+                if !self.store.transcript.language.isEmpty {
+                    Text("\(self.store.transcript.languageFlag) \(self.store.transcript.language.uppercased())")
+                }
+                if self.store.transcript.speakerCount > 0 {
+                    Label("\(self.store.transcript.speakerCount)", systemImage: "person.2")
+                }
+                if let model = self.store.modelDisplayName {
+                    Label(model, systemImage: "cpu")
+                }
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+
+            self.actionBar
+
+            if self.store.isDraft {
+                Label(
+                    "Live draft — text editing unlocks when the final transcript replaces it.",
+                    systemImage: "bolt.fill"
+                )
+                .font(.caption)
+                .foregroundStyle(.orange)
+            }
+
+            if let error = self.store.transcript.error {
+                Label(error, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(self.store.transcript.success ? .orange : .red)
+                    .lineLimit(2)
+            }
+
+            if let noteError = self.store.noteSaveError {
+                Label(noteError, systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 14)
+    }
+
+    private var phaseBadge: some View {
+        let (label, color): (String, Color) = if !self.store.transcript.success {
+            ("FAILED", .red)
+        } else if self.store.isDraft {
+            ("LIVE DRAFT", .orange)
+        } else {
+            ("FINAL", .green)
+        }
+        return Text(label)
+            .font(.caption.weight(.bold))
+            .foregroundStyle(color)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4)
+            .background(Capsule().fill(color.opacity(0.12)))
+    }
+
+    private var actionBar: some View {
+        HStack(spacing: 8) {
+            Button {
+                self.copy(self.store.plainTextTranscript, confirmation: "Transcript copied")
+            } label: {
+                Label("Copy Transcript", systemImage: "doc.on.doc")
+            }
+            .disabled(self.store.plainTextTranscript.isEmpty)
+
+            Menu {
+                Toggle("Include Timestamps", isOn: self.$markdownIncludesTimestamps)
+                Toggle("Include Speaker Names", isOn: self.$markdownIncludesSpeakers)
+            } label: {
+                Label("Copy as Markdown", systemImage: "doc.richtext")
+            } primaryAction: {
+                self.copy(
+                    self.store.combinedMarkdown(options: self.markdownOptions),
+                    confirmation: "Note + transcript copied"
+                )
+            }
+            .fixedSize()
+            .disabled(self.store.segments.isEmpty)
+
+            if self.store.transcript.speakerCount > 0 || !self.store.orderedSpeakers.isEmpty {
+                Button {
+                    SpeakerReviewWindowManager.shared.open(transcript: self.store.transcript)
+                } label: {
+                    Label("Review Speakers", systemImage: "person.wave.2")
+                }
+            }
+
+            Button {
+                self.store.saveNoteNow()
+                self.onReprocess(self.store.transcript)
+            } label: {
+                Label("Reprocess…", systemImage: "arrow.clockwise")
+            }
+
+            Button {
+                NSWorkspace.shared.activateFileViewerSelecting(
+                    [URL(fileURLWithPath: self.store.transcript.transcriptPath)]
+                )
+            } label: {
+                Label("Show in Finder", systemImage: "folder")
+            }
+
+            if let confirmation = self.copyConfirmation {
+                Label(confirmation, systemImage: "checkmark.circle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.green)
+                    .transition(.opacity)
+            } else if let editStatus = self.store.editStatus {
+                Label(editStatus, systemImage: "checkmark.circle")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer()
+
+            Toggle(isOn: self.$isNotesVisible.animation(.easeInOut(duration: 0.15))) {
+                Label("Notes", systemImage: "sidebar.trailing")
+            }
+            .toggleStyle(.button)
+            .help("Show or hide the notes panel")
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+    }
+
+    // MARK: Transcript pane
+
+    @ViewBuilder
+    private var transcriptPane: some View {
+        if self.store.segments.isEmpty {
+            self.transcriptFallback
+        } else {
+            VStack(spacing: 0) {
+                self.searchBar
+
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 8) {
+                        ForEach(self.visibleSegments) { segment in
+                            TranscriptSegmentRow(
+                                segment: segment,
+                                speakerColor: segment.speaker.map { speaker in
+                                    SpeakerPalette.color(
+                                        at: self.store.colorIndex(forSpeaker: speaker)
+                                    )
+                                },
+                                isEditable: self.store.canEditSegments,
+                                isEditing: self.editingSegmentID == segment.id,
+                                editingText: self.$editingText,
+                                onBeginEditing: { self.beginEditing(segment) },
+                                onCommit: { self.commitEdit(segment) },
+                                onCancel: { self.cancelEdit() }
+                            )
+                        }
+                    }
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 20)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var transcriptFallback: some View {
+        if !self.store.transcript.success {
+            ContentUnavailableView(
+                "Transcription Failed",
+                systemImage: "exclamationmark.triangle",
+                description: Text(self.store.transcript.error ?? "This recording could not be transcribed.")
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if !self.store.plainTextTranscript.isEmpty {
+            ScrollView {
+                Text(self.store.plainTextTranscript)
+                    .font(.body)
+                    .lineSpacing(3)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(20)
+            }
+        } else {
+            ContentUnavailableView(
+                "No Transcript Content",
+                systemImage: "doc.questionmark",
+                description: Text(self.store.loadError ?? "The transcript files could not be found on disk.")
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private var searchBar: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .foregroundStyle(.secondary)
+            TextField("Search this transcript…", text: self.$searchQuery)
+                .textFieldStyle(.plain)
+            if !self.searchQuery.isEmpty {
+                Button {
+                    self.searchQuery = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+            Text(
+                self.searchQuery.isEmpty
+                    ? "\(self.store.segments.count) segments"
+                    : "\(self.visibleSegments.count) of \(self.store.segments.count)"
+            )
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .monospacedDigit()
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: 8)
+                .fill(Color(nsColor: .textBackgroundColor))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(Color.primary.opacity(0.1))
+        )
+        .padding(.horizontal, 20)
+        .padding(.vertical, 12)
+    }
+
+    // MARK: Notes pane
+
+    private var notesPane: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("My Notes", systemImage: "square.and.pencil")
+                    .font(.headline)
+                Spacer()
+                Text(self.noteSaveStatus)
+                    .font(.caption)
+                    .foregroundStyle(self.store.noteSaveError == nil ? Color.secondary : Color.orange)
+            }
+
+            ZStack(alignment: .topLeading) {
+                TextEditor(text: Binding(
+                    get: { self.store.notes },
+                    set: { self.store.setNotes($0) }
+                ))
+                .font(.body)
+                .scrollContentBackground(.hidden)
+                .padding(7)
+
+                if self.store.notes.isEmpty {
+                    Text("Decisions, questions, action items, links…")
+                        .foregroundStyle(.tertiary)
+                        .padding(.horizontal, 13)
+                        .padding(.vertical, 15)
+                        .allowsHitTesting(false)
+                }
+            }
+            .background(
+                RoundedRectangle(cornerRadius: 10)
+                    .fill(Color(nsColor: .textBackgroundColor))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10)
+                    .stroke(Color.primary.opacity(0.1))
+            )
+
+            Text("Saved as Markdown beside your transcripts")
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+        }
+        .padding(16)
+    }
+
+    private var noteSaveStatus: String {
+        if self.store.noteSaveError != nil { return "Not saved" }
+        if self.store.isSavingNote { return "Saving…" }
+        if self.store.lastSavedAt != nil { return "Saved" }
+        return "Ready"
+    }
+
+    // MARK: Actions
+
+    private func beginEditing(_ segment: EditableTranscriptSegment) {
+        self.editingSegmentID = segment.id
+        self.editingText = segment.text
+    }
+
+    private func commitEdit(_ segment: EditableTranscriptSegment) {
+        do {
+            try self.store.updateSegment(id: segment.id, text: self.editingText)
+            self.cancelEdit()
+        } catch {
+            self.errorMessage = error.localizedDescription
+        }
+    }
+
+    private func cancelEdit() {
+        self.editingSegmentID = nil
+        self.editingText = ""
+    }
+
+    private func copy(_ content: String, confirmation: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(content, forType: .string)
+        withAnimation { self.copyConfirmation = confirmation }
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(2))
+            withAnimation { self.copyConfirmation = nil }
+        }
+    }
+}
+
+@MainActor
+private struct TranscriptSegmentRow: View {
+    let segment: EditableTranscriptSegment
+    let speakerColor: Color?
+    let isEditable: Bool
+    let isEditing: Bool
+    @Binding var editingText: String
+    let onBeginEditing: () -> Void
+    let onCommit: () -> Void
+    let onCancel: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            Text(self.segment.timestamp)
+                .font(.caption.monospacedDigit().weight(.medium))
+                .foregroundStyle(Color.accentColor)
+                .frame(width: 52, alignment: .trailing)
+                .padding(.top, 3)
+
+            VStack(alignment: .leading, spacing: 5) {
+                if let speaker = self.segment.speaker, let color = self.speakerColor {
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(color)
+                            .frame(width: 7, height: 7)
+                        Text(speaker)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(color)
+                    }
+                }
+
+                if self.isEditing {
+                    self.editor
+                } else {
+                    Text(self.segment.text)
+                        .font(.body)
+                        .lineSpacing(2)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .onTapGesture(count: 2) {
+                            if self.isEditable { self.onBeginEditing() }
+                        }
+                }
+            }
+
+            if self.isEditable, self.isHovered, !self.isEditing {
+                Button {
+                    self.onBeginEditing()
+                } label: {
+                    Image(systemName: "pencil")
+                        .font(.caption)
+                }
+                .buttonStyle(.borderless)
+                .help("Edit this text (or double-click it)")
+            }
+        }
+        .padding(11)
+        .background(
+            RoundedRectangle(cornerRadius: 10)
+                .fill(Color(nsColor: .textBackgroundColor))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .stroke(
+                    self.isEditing
+                        ? Color.accentColor.opacity(0.55)
+                        : Color.primary.opacity(0.08)
+                )
+        )
+        .onHover { self.isHovered = $0 }
+    }
+
+    private var editor: some View {
+        VStack(alignment: .trailing, spacing: 8) {
+            TextEditor(text: self.$editingText)
+                .font(.body)
+                .scrollContentBackground(.hidden)
+                .frame(minHeight: 56)
+                .padding(5)
+                .background(
+                    RoundedRectangle(cornerRadius: 6)
+                        .fill(Color(nsColor: .windowBackgroundColor))
+                )
+
+            HStack(spacing: 8) {
+                Text("Saves to TXT, SRT, VTT, and TSV too")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                Spacer()
+                Button("Cancel", action: self.onCancel)
+                    .keyboardShortcut(.cancelAction)
+                Button("Save", action: self.onCommit)
+                    .keyboardShortcut(.return, modifiers: [.command])
+                    .buttonStyle(.borderedProminent)
+                    .disabled(
+                        self.editingText
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                            .isEmpty
+                    )
+            }
+            .controlSize(.small)
+        }
+    }
+}

@@ -4,6 +4,7 @@ WhisperX Automated Transcription Script
 Transcribes audio files with language detection, alignment, and diarization.
 """
 
+import gc
 import json
 import os
 import sys
@@ -398,6 +399,12 @@ def transcribe_audio(
         console.print(f"[green]✅ Transcription complete: {actual_speed:.1f}x realtime speed[/green]")
         console.print()
         update_progress("transcribing", 60, "Transcription complete")
+
+        # Free whisper model before loading alignment model
+        del model
+        gc.collect()
+        if device == "cuda":
+            torch.cuda.empty_cache()
         
         # Create output directories and initialize variables before progress context
         output_path = Path(output_dir)
@@ -445,6 +452,12 @@ def transcribe_audio(
             )
             progress.update(main_task, advance=15)
 
+            # Free alignment model before diarization
+            del model_a, metadata
+            gc.collect()
+            if device == "cuda":
+                torch.cuda.empty_cache()
+
             # Save intermediate transcript before diarization
             if diarize:
                 progress.update(main_task, description="💾 Saving intermediate transcript...", advance=2)
@@ -478,7 +491,12 @@ def transcribe_audio(
                     
                     diarize_segments = diarize_model(audio)
                     result = whisperx.assign_word_speakers(diarize_segments, result)
-                    
+
+                    del diarize_model, diarize_segments
+                    gc.collect()
+                    if device == "cuda":
+                        torch.cuda.empty_cache()
+
                     diarize_elapsed = time.time() - diarize_start
                     diarize_speed = duration / diarize_elapsed if diarize_elapsed > 0 else 0
                     console.print(f"[green]✅ Diarization complete: {diarize_speed:.1f}x realtime speed[/green]")
@@ -488,7 +506,8 @@ def transcribe_audio(
                     eta = calculate_eta(progress_start_time, current_progress)
                     progress.update(main_task, advance=10, eta=eta)
                 except Exception as e:
-                    console.print(f"[yellow]⚠️ Speaker diarization failed: {str(e)[:100]}[/yellow]")
+                    logger.exception("Speaker diarization failed")
+                    console.print(f"[yellow]⚠️ Speaker diarization failed: {e}[/yellow]")
                     if not hf_token:
                         console.print("[yellow]💡 For better diarization support, set HF_TOKEN in .env[/yellow]")
                     progress.update(main_task, advance=15)
