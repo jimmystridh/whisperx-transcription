@@ -5,7 +5,7 @@ import SwiftUI
 final class TranscriptPreviewWindowManager {
     static let shared = TranscriptPreviewWindowManager()
 
-    private var windowController: NSWindowController?
+    private var windowController: PersistentAppWindowController?
 
     func open(transcript: Transcript) {
         do {
@@ -46,7 +46,7 @@ final class TranscriptPreviewWindowManager {
         window.setFrameAutosaveName("TranscriptPreviewWindow")
 
         self.windowController?.close()
-        let windowController = NSWindowController(window: window)
+        let windowController = PersistentAppWindowController(window: window)
         self.windowController = windowController
         windowController.showWindow(nil)
         NSApp.activate(ignoringOtherApps: true)

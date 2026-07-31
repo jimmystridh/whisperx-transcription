@@ -5,7 +5,7 @@ import SwiftUI
 final class TranscriptLibraryWindowManager {
     static let shared = TranscriptLibraryWindowManager()
 
-    private var windowController: NSWindowController?
+    private var windowController: PersistentAppWindowController?
     private var historyStore: HistoryStore?
     private let selection = TranscriptLibrarySelection()
 
@@ -40,7 +40,7 @@ final class TranscriptLibraryWindowManager {
         window.isReleasedWhenClosed = false
         window.setFrameAutosaveName("TranscriptLibraryWindow")
 
-        let windowController = NSWindowController(window: window)
+        let windowController = PersistentAppWindowController(window: window)
         self.windowController = windowController
         windowController.showWindow(nil)
         NSApp.activate(ignoringOtherApps: true)
