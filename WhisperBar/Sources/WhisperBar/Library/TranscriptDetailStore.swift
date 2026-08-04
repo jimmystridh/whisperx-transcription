@@ -23,7 +23,8 @@ final class TranscriptDetailStore: ObservableObject {
     let reference: TranscriptNoteReference
     let noteMarkdownURL: URL
 
-    private let artifacts: TranscriptArtifacts?
+    private var artifacts: TranscriptArtifacts?
+    private let fileManager: FileManager
     private let noteRepository: TranscriptNoteRepository
     private let meetingNotesManager: MeetingNotesGenerationManager
     private var lastData: Data?
@@ -38,6 +39,7 @@ final class TranscriptDetailStore: ObservableObject {
         meetingNotesManager: MeetingNotesGenerationManager = .shared
     ) {
         self.transcript = transcript
+        self.fileManager = fileManager
         self.noteRepository = TranscriptNoteRepository(paths: paths)
         self.meetingNotesManager = meetingNotesManager
 
@@ -132,7 +134,11 @@ final class TranscriptDetailStore: ObservableObject {
     }
 
     var canGenerateMeetingNotes: Bool {
-        !self.isDraft && !self.plainTextTranscript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !self.isDraft && self.hasTranscript
+    }
+
+    var hasTranscript: Bool {
+        !self.plainTextTranscript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     var googleDocsExportSource: GoogleDocsExportSource {
@@ -255,6 +261,9 @@ final class TranscriptDetailStore: ObservableObject {
 
     func combinedMarkdown(options: TranscriptMarkdownOptions = .default) -> String {
         var output = "# \(self.title)\n\n"
+        if let context = self.calendarContext {
+            output += TranscriptMarkdown.meetingSection(context)
+        }
         if !self.generatedMeetingNotes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             output += "## Generated meeting notes\n\n\(self.generatedMeetingNotes)\n\n"
         }
@@ -274,8 +283,14 @@ final class TranscriptDetailStore: ObservableObject {
     }
 
     private func refreshDocument() {
+        if self.artifacts == nil {
+            self.artifacts = try? TranscriptArtifacts.resolve(
+                startingAt: URL(fileURLWithPath: self.transcript.transcriptPath),
+                fileManager: self.fileManager
+            )
+        }
         guard let artifacts = self.artifacts,
-              FileManager.default.fileExists(atPath: artifacts.jsonURL.path)
+              self.fileManager.fileExists(atPath: artifacts.jsonURL.path)
         else {
             return
         }

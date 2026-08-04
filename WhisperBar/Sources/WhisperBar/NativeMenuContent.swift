@@ -378,7 +378,7 @@ struct NativeMenuContent: View {
     private func openLatestTranscript() {
         guard let latest = self.historyStore.transcripts.first,
               latest.success else { return }
-        TranscriptPreviewWindowManager.shared.open(transcript: latest)
+        TranscriptLibraryWindowManager.shared.open(selecting: latest)
     }
 }
 

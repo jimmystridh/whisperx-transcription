@@ -10,11 +10,18 @@ final class TranscriptLibraryWindowManager {
     private let selection = TranscriptLibrarySelection()
 
     func open(selecting transcript: Transcript? = nil) {
-        if let transcript {
-            self.selection.selectedID = transcript.id
+        self.open(selectingID: transcript?.id)
+    }
+
+    func open(selectingID transcriptID: String?) {
+        if let transcriptID {
+            self.selection.focus(transcriptID: transcriptID)
         }
 
         if let windowController {
+            if let historyStore = self.historyStore {
+                Task { await historyStore.refresh() }
+            }
             windowController.showWindow(nil)
             NSApp.activate(ignoringOtherApps: true)
             return

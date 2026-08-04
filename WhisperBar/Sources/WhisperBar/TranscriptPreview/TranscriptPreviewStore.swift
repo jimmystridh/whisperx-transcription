@@ -130,7 +130,7 @@ final class TranscriptPreviewStore: ObservableObject {
         )
         let data = try Data(contentsOf: artifacts.jsonURL)
         let snapshot = try TranscriptPreviewSnapshot(data: data)
-        let transcript = Self.historyTranscript(
+        let transcript = TranscriptHistoryIndex.transcript(
             matchingBaseName: artifacts.baseName,
             paths: paths
         )
@@ -353,16 +353,7 @@ final class TranscriptPreviewStore: ObservableObject {
     func combinedMarkdown(options: TranscriptMarkdownOptions = .default) -> String {
         var output = "# \(self.title)\n\n"
         if let context = self.calendarContext {
-            output += "## Meeting\n\n"
-            output += "**When:** \(context.startDate.formatted(date: .abbreviated, time: .shortened))"
-            output += "–\(context.endDate.formatted(date: .omitted, time: .shortened))\n\n"
-            if let organizer = context.organizer {
-                output += "**Organizer:** \(organizer.displayName)\n\n"
-            }
-            let invitees = context.participants.filter { !$0.isCurrentUser }
-            if !invitees.isEmpty {
-                output += "**Invitees:** \(invitees.map(\.displayName).joined(separator: ", "))\n\n"
-            }
+            output += TranscriptMarkdown.meetingSection(context)
         }
         if !self.generatedMeetingNotes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             output += "## Generated meeting notes\n\n\(self.generatedMeetingNotes)\n\n"
@@ -421,22 +412,6 @@ final class TranscriptPreviewStore: ObservableObject {
             }
             guard !Task.isCancelled else { return }
             self?.saveNoteNow()
-        }
-    }
-
-    private static func historyTranscript(
-        matchingBaseName baseName: String,
-        paths: AppPaths
-    ) -> Transcript? {
-        guard let data = try? Data(contentsOf: paths.historyFile),
-              let history = try? JSONDecoder().decode([String: [Transcript]].self, from: data)
-        else {
-            return nil
-        }
-        return history["transcripts"]?.first { transcript in
-            URL(fileURLWithPath: transcript.transcriptPath)
-                .deletingPathExtension()
-                .lastPathComponent == baseName
         }
     }
 

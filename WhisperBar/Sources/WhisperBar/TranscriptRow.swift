@@ -92,7 +92,7 @@ struct TranscriptRow: View {
                         .font(.caption)
                 }
                 .buttonStyle(.borderless)
-                .help("Open meeting note and transcript")
+                .help("Open this meeting note in the Transcript Library")
 
                 if self.transcript.speakerCount > 0 {
                     Button {
@@ -157,7 +157,7 @@ struct TranscriptRow: View {
     }
 
     private func openMeetingNote() {
-        TranscriptPreviewWindowManager.shared.open(transcript: self.transcript)
+        TranscriptLibraryWindowManager.shared.open(selecting: self.transcript)
     }
 
     private func openInExternalEditor() {

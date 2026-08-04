@@ -51,7 +51,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func application(_: NSApplication, open urls: [URL]) {
         guard let transcriptURL = urls.first else { return }
-        TranscriptPreviewWindowManager.shared.open(fileURL: transcriptURL)
+        if let known = TranscriptHistoryIndex.transcript(matching: transcriptURL) {
+            TranscriptLibraryWindowManager.shared.open(selecting: known)
+        } else {
+            TranscriptPreviewWindowManager.shared.open(fileURL: transcriptURL)
+        }
     }
 
 }

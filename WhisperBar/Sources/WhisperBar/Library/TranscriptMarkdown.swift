@@ -14,6 +14,24 @@ struct TranscriptMarkdownOptions: Equatable, Sendable {
 }
 
 enum TranscriptMarkdown {
+    static func meetingSection(_ context: CalendarMeetingContext) -> String {
+        var output = "## Meeting\n\n"
+        output += "**When:** \(context.startDate.formatted(date: .abbreviated, time: .shortened))"
+        output += "–\(context.endDate.formatted(date: .omitted, time: .shortened))\n\n"
+        output += "**Calendar:** \(context.calendarName)\n\n"
+        if let meetingURL = context.meetingURL {
+            output += "**Join:** \(meetingURL.absoluteString)\n\n"
+        }
+        if let organizer = context.organizer {
+            output += "**Organizer:** \(organizer.displayName)\n\n"
+        }
+        let invitees = context.participants.filter { !$0.isCurrentUser }
+        if !invitees.isEmpty {
+            output += "**Invitees:** \(invitees.map(\.displayName).joined(separator: ", "))\n\n"
+        }
+        return output
+    }
+
     static func line(
         timestamp: String,
         speaker: String?,

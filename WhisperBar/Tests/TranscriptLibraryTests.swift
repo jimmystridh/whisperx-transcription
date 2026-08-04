@@ -262,7 +262,130 @@ struct TranscriptLibraryTests {
         #expect(full.contains("**0:00 — SPEAKER_00:** Original opening line"))
     }
 
+    @Test
+    func combinedMarkdownIncludesTheCalendarMeetingSection() throws {
+        let (root, paths) = try Self.temporaryPaths()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let transcript = try Self.writeTranscriptFixture(paths: paths, baseName: "planning")
+
+        let repository = TranscriptNoteRepository(paths: paths)
+        let artifacts = try TranscriptArtifacts.resolve(
+            startingAt: URL(fileURLWithPath: transcript.transcriptPath)
+        )
+        let reference = TranscriptNoteReference(transcript: transcript, artifacts: artifacts)
+        try repository.prepare(reference: reference)
+        try repository.enrich(reference: reference, calendarContext: Self.calendarContext())
+
+        let store = TranscriptDetailStore(transcript: transcript, paths: paths)
+        let markdown = store.combinedMarkdown()
+
+        #expect(markdown.contains("## Meeting"))
+        #expect(markdown.contains("**Calendar:** Work"))
+        #expect(markdown.contains("**Join:** https://meet.example.com/planning"))
+        #expect(markdown.contains("**Organizer:** Ada Lovelace"))
+        #expect(markdown.contains("**Invitees:** Grace Hopper"))
+        #expect(markdown.contains("**SPEAKER_00:** Original opening line"))
+    }
+
+    @Test
+    func exposesTheCalendarContextStoredWithTheNote() throws {
+        let (root, paths) = try Self.temporaryPaths()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let transcript = try Self.writeTranscriptFixture(paths: paths, baseName: "invited")
+
+        let repository = TranscriptNoteRepository(paths: paths)
+        let artifacts = try TranscriptArtifacts.resolve(
+            startingAt: URL(fileURLWithPath: transcript.transcriptPath)
+        )
+        let reference = TranscriptNoteReference(transcript: transcript, artifacts: artifacts)
+        try repository.prepare(reference: reference)
+        try repository.enrich(reference: reference, calendarContext: Self.calendarContext())
+
+        let store = TranscriptDetailStore(transcript: transcript, paths: paths)
+        #expect(store.calendarContext?.calendarName == "Work")
+        #expect(store.calendarContext?.inviteeCount == 1)
+        #expect(store.noteMarkdownURL == repository.markdownURL(baseName: "invited"))
+    }
+
+    // MARK: Deep links
+
+    @Test
+    func findsHistoryTranscriptsByTranscriptFileURL() throws {
+        let (root, paths) = try Self.temporaryPaths()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let transcript = try Self.writeTranscriptFixture(paths: paths, baseName: "deep-link")
+        try Self.writeHistory([transcript], paths: paths)
+
+        let textURL = URL(fileURLWithPath: transcript.transcriptPath)
+        #expect(TranscriptHistoryIndex.transcript(matching: textURL, paths: paths)?.id == "deep-link")
+
+        let jsonURL = paths.transcripts.appendingPathComponent("formats/deep-link.json")
+        #expect(TranscriptHistoryIndex.transcript(matching: jsonURL, paths: paths)?.id == "deep-link")
+
+        let unknown = paths.transcripts.appendingPathComponent("not-recorded.txt")
+        #expect(TranscriptHistoryIndex.transcript(matching: unknown, paths: paths) == nil)
+    }
+
+    @Test
+    func focusingASelectionClearsFiltersThroughARequestCounter() {
+        let selection = TranscriptLibrarySelection()
+        #expect(selection.focusRequests == 0)
+
+        selection.focus(transcriptID: "abc")
+        #expect(selection.selectedID == "abc")
+        #expect(selection.focusRequests == 1)
+
+        selection.focus(transcriptID: "abc")
+        #expect(selection.focusRequests == 2)
+    }
+
     // MARK: Helpers
+
+    private static func calendarContext() -> CalendarMeetingContext {
+        CalendarMeetingContext(
+            eventIdentifier: "event-1",
+            title: "Planning",
+            startDate: Date(timeIntervalSince1970: 1_800_000_000),
+            endDate: Date(timeIntervalSince1970: 1_800_003_600),
+            calendarName: "Work",
+            accountName: "owner@example.com",
+            providerName: "Google Calendar",
+            organizer: CalendarParticipant(
+                name: "Ada Lovelace",
+                email: "ada@example.com",
+                status: "Accepted",
+                role: "Chair",
+                isCurrentUser: false
+            ),
+            participants: [
+                CalendarParticipant(
+                    name: "Grace Hopper",
+                    email: "grace@example.com",
+                    status: "Accepted",
+                    role: "Required",
+                    isCurrentUser: false
+                ),
+                CalendarParticipant(
+                    name: "Me",
+                    email: "me@example.com",
+                    status: "Accepted",
+                    role: "Required",
+                    isCurrentUser: true
+                ),
+            ],
+            meetingURL: URL(string: "https://meet.example.com/planning"),
+            location: nil
+        )
+    }
+
+    private static func writeHistory(_ transcripts: [Transcript], paths: AppPaths) throws {
+        try FileManager.default.createDirectory(
+            at: paths.stateDirectory,
+            withIntermediateDirectories: true
+        )
+        let data = try JSONEncoder().encode(["transcripts": transcripts])
+        try data.write(to: paths.historyFile, options: .atomic)
+    }
 
     private static func makeTranscript(
         id: String,

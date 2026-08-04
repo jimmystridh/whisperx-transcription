@@ -4,6 +4,12 @@ import SwiftUI
 @MainActor
 final class TranscriptLibrarySelection: ObservableObject {
     @Published var selectedID: String?
+    @Published private(set) var focusRequests = 0
+
+    func focus(transcriptID: String) {
+        self.selectedID = transcriptID
+        self.focusRequests += 1
+    }
 }
 
 @MainActor
@@ -63,6 +69,10 @@ struct TranscriptLibraryView: View {
             if self.selection.selectedID == nil {
                 self.selection.selectedID = self.filteredTranscripts.first?.id
             }
+        }
+        .onChange(of: self.selection.focusRequests) {
+            self.searchQuery = ""
+            self.filter = .all
         }
         .sheet(item: self.$transcriptToReprocess) { transcript in
             TranscriptReprocessingView(
@@ -175,21 +185,26 @@ struct TranscriptLibraryView: View {
 
     @ViewBuilder
     private func contextMenu(for transcript: Transcript) -> some View {
+        Button("Open Meeting Note") {
+            self.selection.selectedID = transcript.id
+        }
         Button("Reprocess…") {
             self.transcriptToReprocess = transcript
-        }
-        Divider()
-        Button("Open Meeting Note") {
-            TranscriptPreviewWindowManager.shared.open(transcript: transcript)
         }
         if transcript.speakerCount > 0 {
             Button("Review Speakers") {
                 SpeakerReviewWindowManager.shared.open(transcript: transcript)
             }
         }
-        Button("Show in Finder") {
+        Divider()
+        Button("Show Transcript in Finder") {
             let url = URL(fileURLWithPath: transcript.transcriptPath)
             NSWorkspace.shared.activateFileViewerSelecting([url])
+        }
+        if let notesPath = transcript.notesMarkdownPath {
+            Button("Show Meeting Note in Finder") {
+                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: notesPath)])
+            }
         }
     }
 

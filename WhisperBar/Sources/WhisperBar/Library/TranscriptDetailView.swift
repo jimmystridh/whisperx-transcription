@@ -59,6 +59,11 @@ struct TranscriptDetailView: View {
             }
         }
         .background(Color(nsColor: .windowBackgroundColor))
+        .background(
+            Button("") { self.store.saveNoteNow() }
+                .keyboardShortcut("s", modifiers: [.command])
+                .hidden()
+        )
         .onDisappear {
             self.store.saveNoteNow()
         }
@@ -113,6 +118,9 @@ struct TranscriptDetailView: View {
                 if let model = self.store.modelDisplayName {
                     Label(model, systemImage: "cpu")
                 }
+                if let inviteeCount = self.store.calendarContext?.inviteeCount, inviteeCount > 0 {
+                    Label("\(inviteeCount) invited", systemImage: "person.crop.circle")
+                }
             }
             .font(.caption)
             .foregroundStyle(.secondary)
@@ -121,11 +129,15 @@ struct TranscriptDetailView: View {
 
             if self.store.isDraft {
                 Label(
-                    "Live draft — text editing unlocks when the final transcript replaces it.",
+                    "Live draft — the transcript updates as the meeting continues. Your title and notes are stored separately and will not be overwritten.",
                     systemImage: "bolt.fill"
                 )
                 .font(.caption)
                 .foregroundStyle(.orange)
+            }
+
+            if let context = self.store.calendarContext {
+                self.calendarCard(context)
             }
 
             if let error = self.store.transcript.error {
@@ -133,6 +145,12 @@ struct TranscriptDetailView: View {
                     .font(.caption)
                     .foregroundStyle(self.store.transcript.success ? .orange : .red)
                     .lineLimit(2)
+            }
+
+            if let loadError = self.store.loadError, !self.store.segments.isEmpty {
+                Label(loadError, systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
             }
 
             if let noteError = self.store.noteSaveError {
@@ -149,6 +167,57 @@ struct TranscriptDetailView: View {
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 14)
+    }
+
+    private func calendarCard(_ context: CalendarMeetingContext) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 12) {
+                Label(
+                    context.startDate.formatted(date: .abbreviated, time: .shortened),
+                    systemImage: "calendar"
+                )
+                Label(context.calendarName, systemImage: "calendar.badge.checkmark")
+                if let meetingURL = context.meetingURL {
+                    Link(destination: meetingURL) {
+                        Label("Join link", systemImage: "video")
+                    }
+                }
+                if let location = context.location, !location.isEmpty {
+                    Label(location, systemImage: "mappin.and.ellipse")
+                        .lineLimit(1)
+                }
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+
+            let invitees = context.participants.filter { !$0.isCurrentUser }
+            if context.organizer != nil || !invitees.isEmpty {
+                Text(Self.participantSummary(context: context, invitees: invitees))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 8)
+                .fill(Color.blue.opacity(0.08))
+        )
+    }
+
+    private static func participantSummary(
+        context: CalendarMeetingContext,
+        invitees: [CalendarParticipant]
+    ) -> String {
+        var parts: [String] = []
+        if let organizer = context.organizer {
+            parts.append("Organizer: \(organizer.displayName)")
+        }
+        if !invitees.isEmpty {
+            parts.append("Invitees: \(invitees.map(\.displayName).joined(separator: ", "))")
+        }
+        return parts.joined(separator: " · ")
     }
 
     private var phaseBadge: some View {
@@ -169,12 +238,44 @@ struct TranscriptDetailView: View {
 
     private var actionBar: some View {
         HStack(spacing: 8) {
+            ViewThatFits(in: .horizontal) {
+                self.actionButtons
+                self.actionButtons.labelStyle(.iconOnly)
+            }
+
+            if let confirmation = self.copyConfirmation {
+                Label(confirmation, systemImage: "checkmark.circle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.green)
+                    .transition(.opacity)
+            } else if let editStatus = self.store.editStatus {
+                Label(editStatus, systemImage: "checkmark.circle")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 8)
+
+            Toggle(isOn: self.$isNotesVisible.animation(.easeInOut(duration: 0.15))) {
+                Label("Notes", systemImage: "sidebar.trailing")
+            }
+            .toggleStyle(.button)
+            .help("Show or hide the notes panel")
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+    }
+
+    private var actionButtons: some View {
+        HStack(spacing: 8) {
             Button {
                 self.copy(self.store.plainTextTranscript, confirmation: "Transcript copied")
             } label: {
                 Label("Copy Transcript", systemImage: "doc.on.doc")
             }
             .disabled(self.store.plainTextTranscript.isEmpty)
+            .help("Copy the plain transcript text")
 
             Menu {
                 Toggle("Include Timestamps", isOn: self.$markdownIncludesTimestamps)
@@ -189,6 +290,7 @@ struct TranscriptDetailView: View {
             }
             .fixedSize()
             .disabled(self.store.segments.isEmpty)
+            .help("Copy the meeting details, notes, and transcript as Markdown")
 
             if self.store.transcript.speakerCount > 0 || !self.store.orderedSpeakers.isEmpty {
                 Button {
@@ -196,6 +298,7 @@ struct TranscriptDetailView: View {
                 } label: {
                     Label("Review Speakers", systemImage: "person.wave.2")
                 }
+                .help("Name the speakers in this transcript")
             }
 
             Menu {
@@ -222,7 +325,9 @@ struct TranscriptDetailView: View {
             } primaryAction: {
                 self.generateMeetingNotes(language: self.store.defaultMeetingNotesLanguage)
             }
+            .fixedSize()
             .disabled(!self.store.canGenerateMeetingNotes || self.store.isGeneratingMeetingNotes)
+            .help("Turn the transcript into structured meeting notes")
 
             Button {
                 self.store.saveNoteNow()
@@ -239,36 +344,36 @@ struct TranscriptDetailView: View {
             } label: {
                 Label("Reprocess…", systemImage: "arrow.clockwise")
             }
+            .help("Transcribe this recording again with another model or language")
 
             Button {
+                self.store.saveNoteNow()
+            } label: {
+                Label("Save", systemImage: "square.and.arrow.down")
+                    .labelStyle(.iconOnly)
+            }
+            .help("Save the title and notes now (⌘S)")
+
+            Menu {
+                Button("Show Transcript in Finder") {
+                    NSWorkspace.shared.activateFileViewerSelecting(
+                        [URL(fileURLWithPath: self.store.transcript.transcriptPath)]
+                    )
+                }
+                Button("Show Meeting Note in Finder") {
+                    self.store.saveNoteNow()
+                    NSWorkspace.shared.activateFileViewerSelecting([self.store.noteMarkdownURL])
+                }
+            } label: {
+                Label("Show in Finder", systemImage: "folder")
+            } primaryAction: {
                 NSWorkspace.shared.activateFileViewerSelecting(
                     [URL(fileURLWithPath: self.store.transcript.transcriptPath)]
                 )
-            } label: {
-                Label("Show in Finder", systemImage: "folder")
             }
-
-            if let confirmation = self.copyConfirmation {
-                Label(confirmation, systemImage: "checkmark.circle.fill")
-                    .font(.caption)
-                    .foregroundStyle(.green)
-                    .transition(.opacity)
-            } else if let editStatus = self.store.editStatus {
-                Label(editStatus, systemImage: "checkmark.circle")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
-            Spacer()
-
-            Toggle(isOn: self.$isNotesVisible.animation(.easeInOut(duration: 0.15))) {
-                Label("Notes", systemImage: "sidebar.trailing")
-            }
-            .toggleStyle(.button)
-            .help("Show or hide the notes panel")
+            .fixedSize()
+            .help("Reveal the transcript or the meeting note in Finder")
         }
-        .buttonStyle(.bordered)
-        .controlSize(.small)
     }
 
     // MARK: Transcript pane
@@ -314,6 +419,13 @@ struct TranscriptDetailView: View {
                 "Transcription Failed",
                 systemImage: "exclamationmark.triangle",
                 description: Text(self.store.transcript.error ?? "This recording could not be transcribed.")
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if self.store.isDraft, !self.store.hasTranscript {
+            ContentUnavailableView(
+                "Listening for Speech",
+                systemImage: "waveform",
+                description: Text("Keep writing notes. The first live transcript excerpts will appear automatically.")
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if !self.store.plainTextTranscript.isEmpty {
@@ -400,7 +512,11 @@ struct TranscriptDetailView: View {
                 ContentUnavailableView {
                     Label("No Generated Notes", systemImage: "sparkles")
                 } description: {
-                    Text("Use Generate Notes above. The transcript language is selected by default.")
+                    Text(
+                        self.store.isDraft
+                            ? "Notes can be generated after the final transcript is ready."
+                            : "Use Generate Notes above. The transcript language is selected by default."
+                    )
                 }
                 .frame(maxWidth: .infinity, minHeight: 130)
             } else {
