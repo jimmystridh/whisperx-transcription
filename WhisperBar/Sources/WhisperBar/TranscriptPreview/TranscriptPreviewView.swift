@@ -69,7 +69,7 @@ struct TranscriptPreviewView: View {
                 } label: {
                     Label("Google Docs…", systemImage: "doc.badge.plus")
                 }
-                .disabled(self.store.generatedMeetingNotes.isEmpty)
+                .disabled(self.store.localOnly || self.store.generatedMeetingNotes.isEmpty)
                 .help("Create and optionally share a Google Docs version of the generated notes")
 
                 Menu {
@@ -203,7 +203,10 @@ struct TranscriptPreviewView: View {
                 }
             }
 
-            if self.store.isGeneratingMeetingNotes {
+            if store.localOnly {
+                Label("Local only · write your own notes below", systemImage: "lock")
+                    .foregroundStyle(.secondary)
+            } else if self.store.isGeneratingMeetingNotes {
                 VStack(spacing: 10) {
                     ProgressView()
                     Text("Codex is turning the transcript into structured notes…")

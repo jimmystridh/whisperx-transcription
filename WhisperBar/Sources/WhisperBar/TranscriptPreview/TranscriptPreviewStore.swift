@@ -108,6 +108,7 @@ final class TranscriptPreviewStore: ObservableObject {
     @Published private(set) var latestGoogleDocsExport: GoogleDocsExportRecord?
 
     let reference: TranscriptNoteReference
+    let localOnly: Bool
     let jsonURL: URL
     let textURL: URL
     let noteMarkdownURL: URL
@@ -194,6 +195,7 @@ final class TranscriptPreviewStore: ObservableObject {
         let noteRepository = TranscriptNoteRepository(paths: paths)
         let note = try noteRepository.prepare(reference: reference)
         self.reference = reference
+        self.localOnly = note.localOnly
         self.snapshot = initialSnapshot
         self.lastData = initialData
         self.hasTranscript = initialData != nil
@@ -218,12 +220,13 @@ final class TranscriptPreviewStore: ObservableObject {
         self.noteMarkdownURL = noteRepository.markdownURL(baseName: reference.baseName)
 
         self.pollingTask = Task { @MainActor [weak self] in
-            while let self, !Task.isCancelled {
+            while !Task.isCancelled {
                 do {
                     try await Task.sleep(for: .seconds(2))
                 } catch {
                     return
                 }
+                guard let self else { return }
                 self.refresh()
                 self.refreshNoteDocument()
                 self.refreshMeetingNotesGenerationState()
@@ -245,7 +248,7 @@ final class TranscriptPreviewStore: ObservableObject {
     }
 
     var canGenerateMeetingNotes: Bool {
-        self.hasTranscript && !self.isDraft && !self.snapshot.excerpts.isEmpty
+        !localOnly && self.hasTranscript && !self.isDraft && !self.snapshot.excerpts.isEmpty
     }
 
     var googleDocsExportSource: GoogleDocsExportSource {

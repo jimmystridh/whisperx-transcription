@@ -4,6 +4,15 @@ enum RecordingRuleRun: String, Codable, Sendable {
     case started, completed, failed
 }
 
+struct RecordingRuleReceipt: Codable, Equatable, Identifiable, Sendable {
+    var id = UUID()
+    let rule: RecordingRule
+    let time: Date
+    let result: RecordingRuleRun
+    let output: URL?
+    let message: String?
+}
+
 @MainActor
 final class RecordingWorkflowCoordinator {
     static let shared = RecordingWorkflowCoordinator(paths: .live)
@@ -35,12 +44,22 @@ final class RecordingWorkflowCoordinator {
         reference: TranscriptNoteReference,
         archivedURL: URL?,
         language: MeetingNotesLanguage,
-        automaticallyGenerateNotes: Bool
+        automaticallyGenerateNotes: Bool,
+        classify: Bool = true
     ) async throws {
         try self.begin(reference)
         defer { self.activeRecordings.remove(reference.jsonURL) }
-        let note = try await self.classificationService.classify(reference: reference, repository: self.repository)
+        var note = try repository.load(reference: reference)
+        guard !note.localOnly else { return }
         var failures: [String] = []
+        if classify {
+            do {
+                note = try await classificationService.classify(reference: reference, repository: repository)
+            } catch {
+                guard note.recordingPreset != nil, !(error is CancellationError) else { throw error }
+                failures.append(error.localizedDescription)
+            }
+        }
         if automaticallyGenerateNotes, note.recordingClassification?.kind == .meeting {
             do {
                 try await self.ensureNotes(reference: reference, language: language)
@@ -51,7 +70,9 @@ final class RecordingWorkflowCoordinator {
             }
         }
         do {
-            _ = try await self.runRules(reference: reference, archivedURL: archivedURL, language: language)
+            if note.recordingPreset?.applyRules ?? true {
+                _ = try await self.runRules(reference: reference, archivedURL: archivedURL, language: language)
+            }
         } catch is CancellationError {
             throw CancellationError()
         } catch {
@@ -62,16 +83,16 @@ final class RecordingWorkflowCoordinator {
 
     func applyRules(
         reference: TranscriptNoteReference,
-        language: MeetingNotesLanguage
+        language: MeetingNotesLanguage,
+        preview: [RecordingRule]? = nil,
+        retry: RecordingRule? = nil
     ) async throws -> String {
         try self.begin(reference)
         defer { self.activeRecordings.remove(reference.jsonURL) }
         let note = try self.repository.load(reference: reference)
-        let archive = note.archivedRecordingPath.map { URL(fileURLWithPath: $0) }
-            ?? self.repository.paths.archive.appendingPathComponent(reference.originalFilename)
-        let archivedURL = note.discardedOriginal != true && FileManager.default.fileExists(atPath: archive.path)
-            ? archive : nil
-        return try await self.runRules(reference: reference, archivedURL: archivedURL, language: language)
+        try note.requireExternalProcessing()
+        return try await runRules(reference: reference, archivedURL: note.archivedAudio(paths: repository.paths),
+                                  language: language, preview: preview, retry: retry)
     }
 
     private func begin(_ reference: TranscriptNoteReference) throws {
@@ -83,42 +104,51 @@ final class RecordingWorkflowCoordinator {
     private func runRules(
         reference: TranscriptNoteReference,
         archivedURL: URL?,
-        language: MeetingNotesLanguage
+        language: MeetingNotesLanguage,
+        preview: [RecordingRule]? = nil,
+        retry: RecordingRule? = nil
     ) async throws -> String {
         let note = try self.repository.load(reference: reference)
+        try note.requireExternalProcessing()
         guard let classification = note.recordingClassification, classification.privacy != .uncertain else {
             return "Choose Private or Work before applying rules."
         }
         let matches = try RecordingRuleSet.load(paths: self.repository.paths).filter { $0.matches(classification) }
+        if let preview, preview != matches { throw RecordingWorkflowError.changed }
+        if let retry, !matches.contains(retry) { throw RecordingWorkflowError.changed }
         guard !matches.isEmpty else { return "No recording rules matched." }
 
         var completed = 0
         var skipped = 0
         var failures: [String] = []
-        for rule in matches {
+        for rule in matches where retry == nil || rule == retry {
             do {
                 try Task.checkCancellation()
                 var latest = try self.repository.load(reference: reference)
-                guard latest.recordingRuleRuns?[rule.id] == nil else {
+                let previous = latest.recordingRuleRuns?[rule.id]
+                guard retry == nil ? previous == nil : (previous == .failed || previous == .started) else {
                     skipped += 1
                     continue
                 }
-                if rule.requiresGeneratedNotes {
-                    try await self.ensureNotes(reference: reference, language: language)
-                    latest = try self.repository.load(reference: reference)
-                }
                 guard let current = latest.recordingClassification, rule.matches(current) else { continue }
-                try self.repository.saveRuleRun(reference: reference, id: rule.id, run: .started)
+                try self.repository.recordAttempt(reference: reference, rule: rule, result: .started)
+                let output: URL?
                 do {
-                    _ = try await self.executor.execute(rule, context: RecordingRuleContext(
+                    if rule.requiresGeneratedNotes {
+                        try await self.ensureNotes(reference: reference, language: language)
+                        latest = try self.repository.load(reference: reference)
+                    }
+                    guard latest.recordingClassification == current else { throw RecordingWorkflowError.changed }
+                    output = try await self.executor.execute(rule, context: RecordingRuleContext(
                         classification: current, reference: reference, recordingURL: archivedURL, note: latest
                     ))
-                    try self.repository.saveRuleRun(reference: reference, id: rule.id, run: .completed)
-                    completed += 1
                 } catch {
-                    try? self.repository.saveRuleRun(reference: reference, id: rule.id, run: .failed)
+                    try? repository.recordAttempt(reference: reference, rule: rule, result: .failed,
+                                                  message: error.localizedDescription)
                     throw error
                 }
+                try repository.recordAttempt(reference: reference, rule: rule, result: .completed, output: output)
+                completed += 1
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
@@ -146,12 +176,14 @@ final class RecordingWorkflowCoordinator {
 }
 
 private enum RecordingWorkflowError: LocalizedError {
+    case changed
     case busy
     case ruleFailures([String])
     case notesFailed(String)
 
     var errorDescription: String? {
         switch self {
+        case .changed: "The recording or rules changed. Review the current actions before applying them."
         case .busy: "This recording already has a workflow in progress."
         case let .ruleFailures(messages): messages.joined(separator: "\n")
         case let .notesFailed(message): "Generated notes are unavailable. \(message)"

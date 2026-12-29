@@ -3,10 +3,11 @@ import Foundation
 
 struct RecordingRule: Codable, Equatable, Identifiable, Sendable {
     let id: String
-    let name: String
-    let privacy: RecordingPrivacy
-    let kind: RecordingKind?
-    let action: RecordingRuleAction
+    var name: String
+    var privacy: RecordingPrivacy
+    var kind: RecordingKind?
+    var action: RecordingRuleAction
+    var enabled: Bool?
 
     var requiresGeneratedNotes: Bool {
         switch self.action {
@@ -17,7 +18,7 @@ struct RecordingRule: Codable, Equatable, Identifiable, Sendable {
     }
 
     func matches(_ classification: RecordingClassification) -> Bool {
-        self.privacy != .uncertain && self.privacy == classification.privacy
+        enabled != false && self.privacy != .uncertain && self.privacy == classification.privacy
             && (self.kind == nil || self.kind == classification.kind)
     }
 
@@ -136,6 +137,19 @@ enum RecordingRuleSet {
         } catch let error as DecodingError {
             throw RecordingRuleError.invalidRule(Self.description(for: error))
         }
+        try validate(rules)
+        return rules
+    }
+
+    static func save(_ rules: [RecordingRule], paths: AppPaths) throws {
+        try validate(rules)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        try FileManager.default.createDirectory(at: paths.appSupport, withIntermediateDirectories: true)
+        try encoder.encode(rules).write(to: fileURL(paths: paths), options: .atomic)
+    }
+
+    private static func validate(_ rules: [RecordingRule]) throws {
         var ruleIDs = Set<String>()
         for rule in rules {
             try rule.validate()
@@ -143,7 +157,6 @@ enum RecordingRuleSet {
                 throw RecordingRuleError.invalidRule("The rule ID \(rule.id) is used more than once.")
             }
         }
-        return rules
     }
 
     private static func description(for error: DecodingError) -> String {
@@ -197,6 +210,7 @@ actor RecordingRuleExecutor {
 
     func execute(_ rule: RecordingRule, context: RecordingRuleContext) async throws -> URL? {
         try Task.checkCancellation()
+        try context.note.requireExternalProcessing()
         try rule.validate()
         guard rule.matches(context.classification) else { throw RecordingRuleError.ruleDoesNotMatch }
 

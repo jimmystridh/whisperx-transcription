@@ -29,6 +29,10 @@ struct Transcript: Identifiable, Codable, Sendable {
     var manualNotes: String
     var generatedMeetingNotes: String
     var notesMarkdownPath: String?
+    var recordingClassification: RecordingClassification?
+    var localOnly = false
+    var searchText = ""
+    var participantNames = ""
 
     init(
         id: String,
@@ -159,6 +163,9 @@ struct Transcript: Identifiable, Codable, Sendable {
         transcript.customTitle = note.title
         transcript.manualNotes = note.notes
         transcript.generatedMeetingNotes = note.generatedNotes ?? ""
+        transcript.recordingClassification = note.recordingClassification
+        transcript.localOnly = note.localOnly
+        transcript.participantNames = (note.calendarContext?.participants.map(\.displayName) ?? []).joined(separator: "\n")
         transcript.notesMarkdownPath = markdownURL.path
         return transcript
     }

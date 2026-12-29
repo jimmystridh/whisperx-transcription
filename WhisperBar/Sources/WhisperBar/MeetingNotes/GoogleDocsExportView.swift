@@ -116,6 +116,7 @@ final class GoogleDocsExportStore: ObservableObject {
         self.errorMessage = nil
         self.defaults.set(account.email, forKey: Self.preferredAccountKey)
         do {
+            try repository.load(reference: source.reference).requireExternalProcessing()
             let result = try await self.service.export(GoogleDocsExportRequest(
                 source: self.source,
                 account: account,

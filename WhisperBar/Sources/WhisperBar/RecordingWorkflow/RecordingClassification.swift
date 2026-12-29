@@ -52,6 +52,7 @@ struct RecordingClassificationService: Sendable {
             throw MeetingNotesGenerationError.emptyTranscript
         }
         let note = try repository.load(reference: reference)
+        try note.requireExternalProcessing()
         let result = try await self.classifier.classify(
             transcript: transcript,
             language: snapshot.language,

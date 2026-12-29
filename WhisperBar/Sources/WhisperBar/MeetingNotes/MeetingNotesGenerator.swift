@@ -38,17 +38,20 @@ struct MeetingNotesSource: Sendable {
 struct MeetingNotesDiscussionPoint: Codable, Equatable, Sendable {
     let topic: String
     let summary: String
+    var timestamp: String?
 }
 
 struct MeetingNotesDecision: Codable, Equatable, Sendable {
     let decision: String
     let rationale: String
+    var timestamp: String?
 }
 
 struct MeetingNotesActionItem: Codable, Equatable, Sendable {
     let action: String
     let owner: String
     let deadline: String
+    var timestamp: String?
 }
 
 struct GeneratedMeetingNotes: Codable, Equatable, Sendable {
@@ -59,8 +62,12 @@ struct GeneratedMeetingNotes: Codable, Equatable, Sendable {
     let openQuestions: [String]
     let risksAndBlockers: [String]
 
-    func markdown(language: MeetingNotesLanguage) -> String {
+    func markdown(language: MeetingNotesLanguage, timestamps: Set<String> = []) -> String {
         var sections: [String] = []
+        func citation(_ timestamp: String?) -> String {
+            guard let timestamp, timestamps.contains(timestamp) else { return "" }
+            return " 〔\(timestamp)〕"
+        }
 
         let summary = Self.blockText(self.summary)
         if !summary.isEmpty {
@@ -71,7 +78,7 @@ struct GeneratedMeetingNotes: Codable, Equatable, Sendable {
             let topic = Self.inlineText(point.topic)
             let summary = Self.inlineText(point.summary)
             guard !topic.isEmpty, !summary.isEmpty else { return nil }
-            return "- **\(topic):** \(summary)"
+            return "- **\(topic):** \(summary)\(citation(point.timestamp))"
         }
         if !discussion.isEmpty {
             sections.append("## \(language.discussionHeading)\n\n\(discussion.joined(separator: "\n"))")
@@ -81,7 +88,7 @@ struct GeneratedMeetingNotes: Codable, Equatable, Sendable {
             let text = Self.inlineText(decision.decision)
             guard !text.isEmpty else { return nil }
             let rationale = Self.inlineText(decision.rationale)
-            return rationale.isEmpty ? "- \(text)" : "- **\(text)** — \(rationale)"
+            return (rationale.isEmpty ? "- \(text)" : "- **\(text)** — \(rationale)") + citation(decision.timestamp)
         }
         if !decisions.isEmpty {
             sections.append("## \(language.decisionsHeading)\n\n\(decisions.joined(separator: "\n"))")
@@ -92,7 +99,7 @@ struct GeneratedMeetingNotes: Codable, Equatable, Sendable {
             guard !action.isEmpty else { return nil }
             let owner = Self.tableCell(item.owner).nilIfEmpty ?? "—"
             let deadline = Self.tableCell(item.deadline).nilIfEmpty ?? "—"
-            return "| \(action) | \(owner) | \(deadline) |"
+            return "| \(action)\(citation(item.timestamp)) | \(owner) | \(deadline) |"
         }
         if !actions.isEmpty {
             let header = "| \(language.actionHeading) | \(language.ownerHeading) | \(language.deadlineHeading) |"
@@ -302,6 +309,7 @@ struct MeetingNotesService: Sendable {
 
         let repository = TranscriptNoteRepository(paths: self.paths)
         let document = try repository.load(reference: reference)
+        try document.requireExternalProcessing()
         let generated = try await self.generator.generate(
             from: MeetingNotesSource(
                 title: document.title,
@@ -317,7 +325,7 @@ struct MeetingNotesService: Sendable {
         }
         return try repository.saveGenerated(
             reference: reference,
-            markdown: generated.markdown(language: language),
+            markdown: generated.markdown(language: language, timestamps: Set(snapshot.excerpts.map(\.timestamp))),
             language: language,
             sourceFingerprint: sourceFingerprint
         )
@@ -350,8 +358,9 @@ enum MeetingNotesPrompt {
                     "properties": [
                         "topic": ["type": "string"],
                         "summary": ["type": "string"],
+                        "timestamp": ["type": "string"],
                     ],
-                    "required": ["topic", "summary"],
+                    "required": ["topic", "summary", "timestamp"],
                     "additionalProperties": false,
                 ],
             ],
@@ -362,8 +371,9 @@ enum MeetingNotesPrompt {
                     "properties": [
                         "decision": ["type": "string"],
                         "rationale": ["type": "string"],
+                        "timestamp": ["type": "string"],
                     ],
-                    "required": ["decision", "rationale"],
+                    "required": ["decision", "rationale", "timestamp"],
                     "additionalProperties": false,
                 ],
             ],
@@ -375,8 +385,9 @@ enum MeetingNotesPrompt {
                         "action": ["type": "string"],
                         "owner": ["type": "string"],
                         "deadline": ["type": "string"],
+                        "timestamp": ["type": "string"],
                     ],
-                    "required": ["action", "owner", "deadline"],
+                    "required": ["action", "owner", "deadline", "timestamp"],
                     "additionalProperties": false,
                 ],
             ],
@@ -403,6 +414,7 @@ enum MeetingNotesPrompt {
         - Distinguish an actual decision from an idea, suggestion, or unresolved proposal.
         - Include an action only when the transcript or the user's notes support it. Preserve the stated owner and deadline; use an empty string when either was not stated.
         - Include a decision rationale only when it was stated; otherwise use an empty string.
+        - For every discussion point, decision and action item, copy the exact timestamp of the most directly supporting transcript line, without brackets (e.g. 3:08). Use an empty timestamp if only handwritten notes support it or the source is unclear. Never estimate a time.
         - Put unresolved matters under open questions and concrete risks or blockers under risks and blockers.
         - Preserve names, product names, acronyms, numbers, and dates exactly when possible.
         - Do not infer attendance from calendar invitees. They are context only.

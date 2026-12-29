@@ -314,19 +314,39 @@ final class TranscriptionPipeline: ObservableObject {
             self.currentFile = url
             self.error = nil
             self.warning = nil
-            let jobSettings = queuedJob.settings ?? self.settings
+            var jobSettings = queuedJob.settings ?? self.settings
+            let intake: RecordingIntake?
+            do {
+                intake = queuedJob.preservesSource ? nil : try RecordingIntake.read(for: url)
+                if let intake {
+                    let reference = TranscriptNoteReference(documentID: intake.documentID, baseName: intake.baseName,
+                                                            originalFilename: url.lastPathComponent, paths: paths)
+                    let note = try noteRepository.load(reference: reference)
+                    guard note.documentID == intake.documentID, note.recordingPreset == intake.preset,
+                          note.archivedRecordingPath == nil, note.discardedOriginal == nil else {
+                        throw RecordingPreset.PresetError.missingPolicy
+                    }
+                    jobSettings.language = intake.preset.language
+                }
+            } catch {
+                self.handleFailure(error, sourceURL: url, historyID: UUID().uuidString)
+                self.onFileFinished?(url, false)
+                self.currentFile = nil
+                self.clearProgressFile()
+                continue
+            }
             let liveDraft = queuedJob.historyID == nil
                 ? self.existingLiveDraft(for: url)
                 : nil
-            let historyID = queuedJob.historyID ?? liveDraft?.historyID ?? UUID().uuidString
+            let historyID = queuedJob.historyID ?? intake?.documentID ?? liveDraft?.historyID ?? UUID().uuidString
 
             let job = Task { @MainActor in
                 try await self.process(
                     url,
                     settings: jobSettings,
                     historyID: historyID,
-                    liveDraft: liveDraft,
-                    baseNameOverride: queuedJob.baseName,
+                    liveDraft: liveDraft?.historyID == historyID ? liveDraft : nil,
+                    baseNameOverride: queuedJob.baseName ?? intake?.baseName,
                     originalFilenameOverride: queuedJob.originalFilename,
                     allowsDraft: queuedJob.allowsDraft,
                     preservesSource: queuedJob.preservesSource
@@ -337,6 +357,7 @@ final class TranscriptionPipeline: ObservableObject {
             do {
                 try await job.value
                 if !queuedJob.preservesSource {
+                    if intake != nil { try? FileManager.default.removeItem(at: RecordingIntake.marker(for: url)) }
                     self.onFileFinished?(url, true)
                 }
             } catch is CancellationError {
@@ -598,21 +619,22 @@ final class TranscriptionPipeline: ObservableObject {
         self.lastResult = result
         self.error = nil
         self.onHistoryChanged?()
+        let reference = TranscriptNoteReference(
+            documentID: historyID, baseName: baseName,
+            originalFilename: finalTranscript.originalFilename, paths: self.paths
+        )
+        let allowsWorkflow = (try? noteRepository.load(reference: reference).localOnly) == false
         if preservesSource {
-            self.onFinalTranscript?(finalTranscript)
+            if allowsWorkflow { self.onFinalTranscript?(finalTranscript) }
         } else {
             let archivedURL = try self.handlePostTranscription(sourceURL: url)
-            let reference = TranscriptNoteReference(
-                documentID: historyID, baseName: baseName,
-                originalFilename: finalTranscript.originalFilename, paths: self.paths
-            )
             do {
                 try self.noteRepository.saveArchivedRecording(reference: reference, url: archivedURL)
             } catch {
                 self.warning = "Transcript ready, but the original audio's location could not be saved: \(error.localizedDescription)"
             }
-            self.onNewRecordingFinalized?(finalTranscript, archivedURL)
-            if !self.settings.enableAutomaticRecordingClassification {
+            if allowsWorkflow { self.onNewRecordingFinalized?(finalTranscript, archivedURL) }
+            if allowsWorkflow, !self.settings.enableAutomaticRecordingClassification {
                 self.onFinalTranscript?(finalTranscript)
             }
         }

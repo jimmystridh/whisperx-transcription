@@ -61,9 +61,11 @@ struct TranscriptNoteDocument: Codable, Equatable, Sendable {
     var googleDocsExports: [GoogleDocsExportRecord]?
     var calendarContext: CalendarMeetingContext?
     var recordingClassification: RecordingClassification?
+    var recordingPreset: RecordingPreset?
     var recordingClassificationWasEdited: Bool?
     var recordingTitleWasEdited: Bool?
     var recordingRuleRuns: [String: RecordingRuleRun]?
+    var ruleReceipts: [RecordingRuleReceipt]?
     var archivedRecordingPath: String?
     var discardedOriginal: Bool?
     let createdAt: Date
@@ -143,6 +145,20 @@ struct TranscriptNoteRepository: Sendable {
         return document
     }
 
+    func savePreset(_ preset: RecordingPreset, reference: TranscriptNoteReference) throws {
+        var document = try load(reference: reference)
+        guard document.documentID == reference.documentID,
+              document.recordingPreset == nil || document.recordingPreset == preset else {
+            throw RecordingPreset.PresetError.missingPolicy
+        }
+        document.recordingPreset = preset
+        if document.recordingClassificationWasEdited != true {
+            document.recordingClassification = RecordingClassification(title: "", privacy: preset.privacy, kind: preset.kind)
+            document.recordingClassificationWasEdited = true
+        }
+        try write(document, reference: reference)
+    }
+
     func saveRecordingClassification(
         reference: TranscriptNoteReference,
         classification: RecordingClassification,
@@ -174,15 +190,25 @@ struct TranscriptNoteRepository: Sendable {
         var document = try self.load(reference: reference)
         document.archivedRecordingPath = url?.path
         document.discardedOriginal = url == nil
+        document.updatedAt = .now
         try self.write(document, reference: reference)
     }
 
-    func saveRuleRun(reference: TranscriptNoteReference, id: String, run: RecordingRuleRun) throws {
+    func recordAttempt(reference: TranscriptNoteReference, rule: RecordingRule, result: RecordingRuleRun,
+                       output: URL? = nil, message: String? = nil) throws {
         var document = try self.load(reference: reference)
         var runs = document.recordingRuleRuns ?? [:]
-        runs[id] = run
+        runs[rule.id] = result
         document.recordingRuleRuns = runs
+        var receipts = document.ruleReceipts ?? []
+        if let last = receipts.last, last.rule.id == rule.id, last.result == .started, result != .started {
+            receipts.removeLast()
+        }
+        receipts.append(RecordingRuleReceipt(rule: rule, time: .now, result: result, output: output, message: message))
+        document.ruleReceipts = receipts
+        document.updatedAt = .now
         try self.write(document, reference: reference)
+        NotificationCenter.default.post(name: .transcriptNoteDidChange, object: reference.baseName)
     }
 
     @discardableResult
@@ -289,6 +315,7 @@ struct TranscriptNoteRepository: Sendable {
         let transcriptLink = "../\(encodedBaseName).txt"
         let dataLink = "../formats/\(encodedBaseName).json"
         var output = "# \(document.title)\n\n"
+        if document.localOnly { output += "**Local only**\n\n" }
         output += "> [Transcript](\(transcriptLink)) · [Structured transcript](\(dataLink))\n\n"
         if let classification = document.recordingClassification {
             output += "**Recording:** \(classification.privacy.displayName) · \(classification.kind.displayName)\n\n"

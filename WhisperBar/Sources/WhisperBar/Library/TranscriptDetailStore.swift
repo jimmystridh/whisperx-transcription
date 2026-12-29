@@ -22,6 +22,11 @@ final class TranscriptDetailStore: ObservableObject {
     @Published private(set) var isClassifyingRecording = false
     @Published private(set) var recordingClassificationError: String?
     @Published private(set) var recordingWorkflowStatus: String?
+    @Published private(set) var ruleRuns: [String: RecordingRuleRun] = [:]
+    @Published private(set) var receipts: [RecordingRuleReceipt] = []
+    @Published private(set) var audioURL: URL?
+    @Published private(set) var generatedFingerprint: String?
+    let localOnly: Bool
 
     let transcript: Transcript
     let reference: TranscriptNoteReference
@@ -32,7 +37,10 @@ final class TranscriptDetailStore: ObservableObject {
     private let noteRepository: TranscriptNoteRepository
     private let meetingNotesManager: MeetingNotesGenerationManager
     private let recordingWorkflow: RecordingWorkflowCoordinator
-    private var lastData: Data?
+    private var lastData: Data? {
+        didSet { currentFingerprint = lastData.map(TranscriptFingerprint.make(from:)) }
+    }
+    private var currentFingerprint: String?
     private var lastNoteUpdatedAt: Date
     private var pollingTask: Task<Void, Never>?
     private var noteSaveTask: Task<Void, Never>?
@@ -89,9 +97,14 @@ final class TranscriptDetailStore: ObservableObject {
         let note = (try? self.noteRepository.prepare(reference: self.reference))
             ?? TranscriptNoteDocument(reference: self.reference)
         self.title = note.title
+        self.localOnly = note.localOnly || transcript.localOnly
+        self.ruleRuns = note.recordingRuleRuns ?? [:]
+        self.receipts = note.ruleReceipts ?? []
+        self.audioURL = note.archivedAudio(paths: paths)
         self.notes = note.notes
         self.recordingClassification = note.recordingClassification
         self.generatedMeetingNotes = note.generatedNotes ?? ""
+        self.generatedFingerprint = note.generatedFromTranscriptFingerprint
         self.generatedMeetingNotesLanguage = note.generatedNotesLanguage
         self.generatedMeetingNotesAt = note.generatedAt
         self.calendarContext = note.calendarContext
@@ -103,14 +116,16 @@ final class TranscriptDetailStore: ObservableObject {
             baseName: self.reference.baseName
         )
         self.lastNoteUpdatedAt = note.updatedAt
+        currentFingerprint = lastData.map(TranscriptFingerprint.make(from:))
 
         self.pollingTask = Task { @MainActor [weak self] in
-            while let self, !Task.isCancelled {
+            while !Task.isCancelled {
                 do {
                     try await Task.sleep(for: .seconds(2))
                 } catch {
                     return
                 }
+                guard let self else { return }
                 self.refreshDocument()
                 self.refreshNote()
                 self.refreshMeetingNotesGenerationState()
@@ -134,6 +149,11 @@ final class TranscriptDetailStore: ObservableObject {
         self.document != nil && self.artifacts != nil && !self.isDraft
     }
 
+    var citationsCurrent: Bool {
+        guard let generatedFingerprint else { return false }
+        return currentFingerprint == generatedFingerprint
+    }
+
     var defaultMeetingNotesLanguage: MeetingNotesLanguage {
         let documentLanguage = self.document?.transcriptionResult().language ?? ""
         return MeetingNotesLanguage.defaultLanguage(
@@ -144,7 +164,7 @@ final class TranscriptDetailStore: ObservableObject {
     }
 
     var canGenerateMeetingNotes: Bool {
-        !self.isDraft && self.hasTranscript
+        !localOnly && !self.isDraft && self.hasTranscript && document != nil
     }
 
     var hasTranscript: Bool {
@@ -264,12 +284,19 @@ final class TranscriptDetailStore: ObservableObject {
         }
     }
 
-    func applyRecordingRules() {
+    func matchingRules() throws -> [RecordingRule] {
+        let note = try noteRepository.load(reference: reference)
+        try note.requireExternalProcessing()
+        guard let label = note.recordingClassification else { return [] }
+        return try RecordingRuleSet.load(paths: noteRepository.paths).filter { $0.matches(label) }
+    }
+
+    func applyRecordingRules(preview: [RecordingRule]? = nil, retry: RecordingRule? = nil) {
         let workflow = self.recordingWorkflow
         let reference = self.reference
         let language = self.defaultMeetingNotesLanguage
         self.runRecordingWorkflow {
-            try await workflow.applyRules(reference: reference, language: language)
+            try await workflow.applyRules(reference: reference, language: language, preview: preview, retry: retry)
         }
     }
 
@@ -382,6 +409,8 @@ final class TranscriptDetailStore: ObservableObject {
               let note = self.noteRepository.loadIfExists(baseName: self.reference.baseName),
               note.updatedAt > self.lastNoteUpdatedAt
                   || note.recordingClassification != self.recordingClassification
+                  || (note.ruleReceipts ?? []) != receipts
+                  || note.archivedAudio(paths: noteRepository.paths) != audioURL
                   || note.title != self.title
         else {
             return
@@ -390,6 +419,9 @@ final class TranscriptDetailStore: ObservableObject {
     }
 
     private func applyNote(_ note: TranscriptNoteDocument) {
+        receipts = note.ruleReceipts ?? []
+        ruleRuns = note.recordingRuleRuns ?? [:]
+        audioURL = note.archivedAudio(paths: noteRepository.paths)
         if !self.titleEdited { self.title = note.title }
         if !self.notesEdited { self.notes = note.notes }
         self.recordingClassification = note.recordingClassification
@@ -400,6 +432,7 @@ final class TranscriptDetailStore: ObservableObject {
     }
 
     private func applyGeneratedNotes(from note: TranscriptNoteDocument) {
+        generatedFingerprint = note.generatedFromTranscriptFingerprint
         self.generatedMeetingNotes = note.generatedNotes ?? ""
         self.generatedMeetingNotesLanguage = note.generatedNotesLanguage
         self.generatedMeetingNotesAt = note.generatedAt

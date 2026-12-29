@@ -7,6 +7,47 @@ import Testing
 @MainActor
 struct TranscriptReprocessingTests {
     @Test
+    func queuedLocalDiaryKeepsPresetAcrossCollisionsAndReprocessing() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = AppPaths(projectRoot: root, appSupport: root.appendingPathComponent("support"),
+                             stateDirectory: root.appendingPathComponent("state"))
+        try paths.createRuntimeDirectories()
+        try FileManager.default.createDirectory(at: paths.whisperModels.appendingPathComponent(WhisperModel.small.rawValue),
+                                                withIntermediateDirectories: true)
+        var preset = RecordingPreset.diary
+        preset.language = .swedish
+        let audio = paths.incoming.appendingPathComponent("LocalOnly-Diary-2.m4a")
+        let mix = root.appendingPathComponent("mix.m4a")
+        try Data("new".utf8).write(to: mix)
+        try Data("existing".utf8).write(to: paths.archive.appendingPathComponent(audio.lastPathComponent))
+        let intake = RecordingIntake(preset: preset, baseName: "LocalOnly-Diary", documentID: "stable-id")
+        try intake.publish(mix: mix, to: audio, paths: paths)
+        let engine = ReprocessingTranscriptionEngine()
+        let pipeline = TranscriptionPipeline(modelManager: ModelManager(paths: paths), paths: paths, engine: engine)
+        pipeline.settings.modelName = WhisperModel.small.rawValue
+        pipeline.settings.enableDiarization = false
+        pipeline.settings.enableFastDraft = false
+        pipeline.settings.enableAutomaticRecordingClassification = true
+        pipeline.settings.language = .english
+        pipeline.onNewRecordingFinalized = { _, _ in Issue.record("Private capture reached Luna") }
+        pipeline.onFinalTranscript = { _ in Issue.record("Private capture reached automatic notes") }
+        pipeline.enqueue(audio)
+        try await Self.waitUntilReprocessingFinishes(pipeline)
+        #expect(await engine.lastRequest?.language == "sv")
+        #expect(!FileManager.default.fileExists(atPath: RecordingIntake.marker(for: audio).path))
+        let item = try #require(TranscriptHistoryIndex.transcript(matchingBaseName: intake.baseName, paths: paths))
+        #expect(item.id == intake.documentID)
+        let detail = TranscriptDetailStore(transcript: item, paths: paths)
+        #expect(detail.localOnly && !detail.canGenerateMeetingNotes)
+        #expect(detail.audioURL?.lastPathComponent == "LocalOnly-Diary-2-2.m4a")
+        try pipeline.reprocess(item, model: .small, language: .english)
+        try await Self.waitUntilReprocessingFinishes(pipeline)
+        #expect(await engine.lastRequest?.language == "en")
+        #expect(try TranscriptNoteRepository(paths: paths).load(reference: detail.reference).localOnly)
+    }
+
+    @Test
     func reprocessesInPlaceWithOverridesAndPreservesNotesAndRecording() async throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
