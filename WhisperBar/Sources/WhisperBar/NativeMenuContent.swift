@@ -15,11 +15,7 @@ struct NativeMenuContent: View {
             return Array(self.historyStore.transcripts.prefix(self.settings.maxRecentTranscripts))
         }
         return self.historyStore.transcripts
-            .filter {
-                $0.displayName.localizedCaseInsensitiveContains(self.searchQuery)
-                    || $0.originalFilename.localizedCaseInsensitiveContains(self.searchQuery)
-                    || $0.manualNotes.localizedCaseInsensitiveContains(self.searchQuery)
-            }
+            .filter { TranscriptLibraryOrganizer.matches($0, query: self.searchQuery) }
             .prefix(self.settings.maxRecentTranscripts)
             .map { $0 }
     }
@@ -27,6 +23,11 @@ struct NativeMenuContent: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             AddFilesButton()
+            if !store.recoveries.isEmpty {
+                Button { store.showRecovery() } label: {
+                    Label("Recover Recordings (\(store.recoveries.count))…", systemImage: "waveform.badge.exclamationmark")
+                }.foregroundStyle(.orange)
+            }
 
             MeetingRecordingSection(
                 store: self.store,
@@ -222,6 +223,7 @@ struct NativeMenuContent: View {
                     set: { self.store.pipeline.settings.enableAutomaticMeetingNotes = $0 }
                 ))
                 Menu("Recording Workflow") {
+                    Button("Recording Presets…") { self.store.editPresets() }
                     Toggle("Automatic Luna Titles & Classification", isOn: Binding(
                         get: { self.store.pipeline.settings.enableAutomaticRecordingClassification },
                         set: { self.store.pipeline.settings.enableAutomaticRecordingClassification = $0 }
@@ -231,6 +233,7 @@ struct NativeMenuContent: View {
                     Button("Edit Recording Rules…") {
                         self.store.openRecordingRules()
                     }
+                    Button("Edit Rules JSON…") { store.openRecordingRulesJSON() }
                 }
 
                 if self.store.pipeline.settings.enableFastDraft {
@@ -450,7 +453,7 @@ struct MeetingRecordingSection: View {
                     Image(systemName: "record.circle.fill")
                         .foregroundStyle(.red)
                         .symbolEffect(.pulse)
-                    Text(target.isManual ? "Manual Recording" : "Recording \(target.displayName)")
+                    Text(target.isManual ? target.displayName : "Recording \(target.displayName)")
                         .font(.headline)
                     Spacer()
                     TimelineView(.periodic(from: .now, by: 1)) { context in
@@ -575,7 +578,18 @@ struct MeetingRecordingSection: View {
         }
     }
 
-    private var manualRecordingControls: some View {
+    @ViewBuilder private var manualRecordingControls: some View {
+        Menu {
+            ForEach(store.preferences.presets) { preset in
+                Button { store.startPreset(preset) } label: {
+                    Label(preset.name + (store.preferences.shortcutID == preset.id ? "   ⌃⌥⌘R" : ""),
+                          systemImage: preset.localOnly ? "lock" : "mic")
+                }
+            }
+            Divider()
+            Button("Manage Presets…") { store.editPresets() }
+        } label: { Label("Record with Preset", systemImage: "slider.horizontal.3") }
+        .menuStyle(.borderlessButton)
         HStack(spacing: 8) {
             Button {
                 self.store.startManualRecording(
@@ -1020,6 +1034,9 @@ struct MeetingMicrophoneStatus: View {
     var isManualRecording = false
 
     var body: some View {
+        if let warning = recorder.healthWarning {
+            Label(warning, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange).font(.caption)
+        }
         if self.isManualRecording {
             Label("Microphone: \(self.recorder.recordingMicrophone?.name ?? "System Default")", systemImage: "mic.fill")
                 .font(.caption)

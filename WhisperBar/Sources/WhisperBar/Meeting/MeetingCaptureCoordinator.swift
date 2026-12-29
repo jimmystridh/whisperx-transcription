@@ -233,7 +233,7 @@ final class MeetingCaptureCoordinator: ObservableObject {
         self.logger.info("Automatic meeting detection stopped")
     }
 
-    func startManualRecording(microphone: MicrophoneDevice?, includeSystemAudio: Bool) async {
+    func startManualRecording(microphone: MicrophoneDevice?, includeSystemAudio: Bool, preset: RecordingPreset? = nil) async {
         guard self.currentTarget == nil else { return }
         if includeSystemAudio, !self.screenCaptureAccessGranted(), !self.requestScreenCaptureAccess() {
             self.hasManualRecordingError = true
@@ -248,7 +248,7 @@ final class MeetingCaptureCoordinator: ObservableObject {
         self.presenceTracker.reset()
         await self.startRecording(target: .manual(
             microphone: microphone,
-            includeSystemAudio: includeSystemAudio
+            includeSystemAudio: includeSystemAudio, preset: preset
         ))
     }
 

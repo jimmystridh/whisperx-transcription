@@ -352,7 +352,7 @@ final class LiveMeetingTranscriber: ObservableObject {
             baseName: baseName,
             historyID: UUID().uuidString,
             modelName: settings.draftModelName,
-            language: settings.language,
+            language: target.manualOptions?.preset?.language ?? settings.language,
             computeDevice: settings.computeDevice
         )
         self.session = session
@@ -367,7 +367,12 @@ final class LiveMeetingTranscriber: ObservableObject {
         )
         self.noteReference = noteReference
         do {
-            try TranscriptNoteRepository(paths: self.paths).prepare(reference: noteReference)
+            let repository = TranscriptNoteRepository(paths: self.paths)
+            if let preset = target.manualOptions?.preset {
+                try repository.savePreset(preset, reference: noteReference)
+            } else {
+                try repository.prepare(reference: noteReference)
+            }
         } catch {
             self.lastError = "Could not create meeting note: \(error.localizedDescription)"
         }

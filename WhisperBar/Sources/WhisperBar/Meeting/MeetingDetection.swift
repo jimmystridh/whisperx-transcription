@@ -50,6 +50,7 @@ struct MeetingAudioProcess: Equatable, Sendable {
 struct ManualRecordingOptions: Equatable, Sendable {
     let microphone: MicrophoneDevice?
     let includeSystemAudio: Bool
+    var preset: RecordingPreset?
 }
 
 struct MeetingCaptureTarget: Equatable, Sendable, Identifiable {
@@ -73,12 +74,12 @@ struct MeetingCaptureTarget: Equatable, Sendable, Identifiable {
     }
 
     var displayName: String {
-        self.software.displayName
+        self.manualOptions?.preset?.name ?? self.software.displayName
     }
 }
 
 extension MeetingCaptureTarget {
-    static func manual(microphone: MicrophoneDevice?, includeSystemAudio: Bool) -> Self {
+    static func manual(microphone: MicrophoneDevice?, includeSystemAudio: Bool, preset: RecordingPreset? = nil) -> Self {
         Self(
             software: .manual,
             windowID: 0,
@@ -88,7 +89,7 @@ extension MeetingCaptureTarget {
             windowTitle: MeetingSoftware.manual.displayName,
             manualOptions: ManualRecordingOptions(
                 microphone: microphone,
-                includeSystemAudio: includeSystemAudio
+                includeSystemAudio: includeSystemAudio, preset: preset
             )
         )
     }

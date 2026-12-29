@@ -228,6 +228,11 @@ final class NotificationManager: NSObject, @unchecked Sendable {
         self.center?.add(request)
     }
 
+    func notifyCaptureWarning(_ message: String) {
+        guard notificationsEnabled else { return }
+        notifyError(title: "Check recording audio", message: message)
+    }
+
     func notifyError(title: String, message: String) {
         let content = UNMutableNotificationContent()
         content.title = title

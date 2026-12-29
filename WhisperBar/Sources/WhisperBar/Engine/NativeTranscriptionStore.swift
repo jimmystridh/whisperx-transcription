@@ -17,6 +17,12 @@ final class NativeTranscriptionStore: ObservableObject {
     @Published var isStopping = false
     @Published var historyRevision = 0
     @Published var warning: String?
+    @Published private(set) var preferences = RecordingPreferences.saved
+    private let shortcut = RecordingShortcut()
+    private let presetWindow = WorkflowWindow()
+    private let rulesWindow = WorkflowWindow()
+    private let recoveryWindow = WorkflowWindow()
+    @Published private(set) var recoveries: [CaptureRecovery] = []
     @Published private(set) var meetingAudioLevels = MeetingAudioLevels.silent
     @Published private(set) var automaticMeetingRecordingEnabled: Bool
 
@@ -88,11 +94,14 @@ final class NativeTranscriptionStore: ObservableObject {
             self.automaticMeetingNotesCoordinator.generateIfNeeded(for: transcript)
         }
         self.pipeline.onNewRecordingFinalized = { [weak self] transcript, archive in
-            guard let self, self.pipeline.settings.enableAutomaticRecordingClassification else { return }
+            guard let self else { return }
+            let classify = self.pipeline.settings.enableAutomaticRecordingClassification
             guard let reference = Self.noteReference(for: transcript) else {
-                self.pipeline.warning = "Recording saved, but Luna needs a structured final transcript."
+                if classify { self.pipeline.warning = "Recording saved, but Luna needs a structured final transcript." }
                 return
             }
+            guard let note = try? TranscriptNoteRepository(paths: paths).load(reference: reference),
+                  !note.localOnly, classify || note.recordingPreset?.applyRules == true else { return }
             let language = MeetingNotesLanguage.defaultLanguage(forTranscriptLanguage: transcript.language)
             let generateNotes = self.pipeline.settings.enableAutomaticMeetingNotes
             Task { @MainActor [weak self] in
@@ -100,7 +109,7 @@ final class NativeTranscriptionStore: ObservableObject {
                 do {
                     try await self.recordingWorkflow.processNewRecording(
                         reference: reference, archivedURL: archive, language: language,
-                        automaticallyGenerateNotes: generateNotes
+                        automaticallyGenerateNotes: generateNotes && classify, classify: classify
                     )
                 } catch is CancellationError {
                     return
@@ -255,9 +264,13 @@ final class NativeTranscriptionStore: ObservableObject {
     func start() {
         guard !self.isReady, !self.isStopping else { return }
         self.logger.notice("Starting native transcription services")
+        recoveries = CaptureRecovery.scan(paths: paths)
         do {
             try self.fileWatcher.startWatching()
             self.isReady = true
+            if !shortcut.setEnabled(preferences.shortcutPreset != nil) {
+                pipeline.warning = "Could not register ⌃⌥⌘R. Check other apps’ shortcuts."
+            }
             self.logger.notice("Incoming file watcher started")
             self.browserMeetingBridge.start()
             if self.automaticMeetingRecordingEnabled {
@@ -270,7 +283,24 @@ final class NativeTranscriptionStore: ObservableObject {
         }
     }
 
+    func showRecovery() {
+        recoveryWindow.show("Recording Recovery") { RecoveryView(store: self) }
+    }
+
+    func recover(_ recording: CaptureRecovery) async throws {
+        guard recoveries.contains(where: { $0.id == recording.id }) else { return }
+        let url = try await recording.recover(paths: paths)
+        recoveries.removeAll { $0.id == recording.id }
+        pipeline.enqueue(url)
+    }
+
     func openRecordingRules() {
+        rulesWindow.show("Recording Rules") {
+            RecordingRulesEditor(paths: paths, onClose: rulesWindow.close)
+        }
+    }
+
+    func openRecordingRulesJSON() {
         do {
             let url = try RecordingRuleSet.prepareFile(paths: self.paths)
             let workspace = NSWorkspace.shared
@@ -299,6 +329,7 @@ final class NativeTranscriptionStore: ObservableObject {
     func stop() async {
         guard !self.isStopping else { return }
         self.isStopping = true
+        _ = shortcut.setEnabled(false)
         self.fileWatcher.stopWatching()
         self.browserMeetingBridge.stop()
         await self.meetingCapture.stopMonitoring(deliverRecording: false)
@@ -327,13 +358,52 @@ final class NativeTranscriptionStore: ObservableObject {
         }
     }
 
-    func startManualRecording(microphone: MicrophoneDevice?, includeSystemAudio: Bool) {
+    func editPresets() {
+        presetWindow.show("Recording Presets") {
+            RecordingPresetsView(store: self, preferences: preferences, dismiss: presetWindow.close)
+        }
+    }
+
+    func savePresets(_ value: RecordingPreferences) throws {
+        try RecordingPreset.validate(value.presets)
+        let data = try JSONEncoder().encode(value)
+        guard shortcut.setEnabled(value.shortcutPreset != nil) else {
+            throw NSError(domain: "WhisperBar", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: "Could not register ⌃⌥⌘R. Check other apps’ shortcuts."
+            ])
+        }
+        UserDefaults.standard.set(data, forKey: "recordingPreferences")
+        preferences = value
+    }
+
+    func togglePresetRecording() {
+        guard let preset = preferences.shortcutPreset else { return }
+        if case let .recording(target, _) = meetingCapture.state {
+            guard target.manualOptions?.preset?.id == preset.id else { NSSound.beep(); return }
+            Task { await stopMeetingRecording() }
+        } else if meetingCapture.currentTarget == nil {
+            startPreset(preset)
+        }
+    }
+
+    func startPreset(_ preset: RecordingPreset) {
+        do {
+            try RecordingPreset.validate([preset])
+            let mic = try preset.microphone(in: MicrophoneDevices.inputDevices())
+            startManualRecording(microphone: mic, includeSystemAudio: preset.includeSystemAudio, preset: preset)
+        } catch {
+            pipeline.warning = error.localizedDescription
+            NSSound.beep()
+        }
+    }
+
+    func startManualRecording(microphone: MicrophoneDevice?, includeSystemAudio: Bool, preset: RecordingPreset? = nil) {
         guard self.isReady, !self.isStopping else { return }
         Task { @MainActor [weak self] in
             guard let self, self.isReady, !self.isStopping else { return }
             await self.meetingCapture.startManualRecording(
                 microphone: microphone,
-                includeSystemAudio: includeSystemAudio
+                includeSystemAudio: includeSystemAudio, preset: preset
             )
         }
     }
@@ -393,6 +463,7 @@ final class NativeTranscriptionStore: ObservableObject {
             self.enrichActiveRecording()
 
         case .finishing, .monitoring, .stopped, .error:
+            if case .error = state, !meetingRecorder.isRecording { recoveries = CaptureRecovery.scan(paths: paths) }
             if let reference = self.recordingNotificationReference {
                 NotificationManager.shared.dismissRecordingNotification(reference: reference)
             }

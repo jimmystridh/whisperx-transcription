@@ -663,6 +663,52 @@ struct MeetingCaptureTests {
 
     @MainActor
     @Test
+    func recoversOrphanTracksWithoutDeletingOrSendingThem() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = AppPaths(projectRoot: root, appSupport: root.appendingPathComponent("support"),
+                             stateDirectory: root.appendingPathComponent("state"))
+        try paths.createRuntimeDirectories()
+        let folder = paths.meetingCaptureTemp.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let mic = folder.appendingPathComponent("microphone-fallback.caf")
+        let other = folder.appendingPathComponent("microphone.caf")
+        try Self.writeTone(to: mic, frequency: 660)
+        try Data("interrupted".utf8).write(to: other)
+        let item = try #require(CaptureRecovery.scan(paths: paths).first)
+        #expect(CaptureRecovery.bestTracks(item.tracks).count == 1)
+        let url = try await item.recover(paths: paths)
+        #expect(try RecordingIntake.read(for: url)?.preset.localOnly == true)
+        #expect(FileManager.default.fileExists(atPath: mic.path))
+        #expect(CaptureRecovery.scan(paths: paths).isEmpty)
+        let player = RecordingPlayer()
+        player.load(url)
+        #expect(player.duration >= 0.2)
+        player.seek(0.1)
+        #expect(player.position == 0.1)
+        player.seek(999)
+        #expect(player.position == player.duration)
+        player.load(nil)
+        #expect(player.duration == 0)
+    }
+
+    @Test
+    func healthDistinguishesSilenceMuteStallsAndLowDisk() {
+        let start = Date()
+        var health = CaptureHealth(start: start, includesSystem: true)
+        let time = start.addingTimeInterval(31)
+        health.record(MeetingAudioLevels(systemAmplitude: 0.2, microphoneAmplitude: 0), at: time)
+        #expect(health.warning(at: time, muted: false, freeBytes: nil)?.contains("microphone") == true)
+        #expect(health.warning(at: time, muted: true, freeBytes: nil) == nil)
+        #expect(health.warning(at: time.addingTimeInterval(12), muted: false, freeBytes: nil)?.contains("stopped") == true)
+        #expect(health.warning(at: time, muted: false, freeBytes: 100)?.contains("1 GB") == true)
+        var manual = CaptureHealth(start: start, includesSystem: false)
+        manual.record(MeetingAudioLevels(systemAmplitude: 0, microphoneAmplitude: 0.2), at: time)
+        #expect(manual.warning(at: time, muted: false, freeBytes: nil) == nil)
+    }
+
+    @MainActor
+    @Test
     func mixesSystemAndMicrophoneTracksIntoM4A() async throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
