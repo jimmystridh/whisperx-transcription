@@ -118,6 +118,8 @@ final class TranscriptPreviewStore: ObservableObject {
     private var lastNoteUpdatedAt: Date
     private var pollingTask: Task<Void, Never>?
     private var noteSaveTask: Task<Void, Never>?
+    private var titleEdited = false
+    private var notesEdited = false
 
     convenience init(
         fileURL: URL,
@@ -286,24 +288,35 @@ final class TranscriptPreviewStore: ObservableObject {
 
     func setTitle(_ title: String) {
         self.title = title
+        self.titleEdited = true
         self.scheduleNoteSave()
     }
 
     func setNotes(_ notes: String) {
         self.notes = notes
+        self.notesEdited = true
         self.scheduleNoteSave()
     }
 
     func saveNoteNow() {
         self.noteSaveTask?.cancel()
         self.noteSaveTask = nil
+        guard self.titleEdited || self.notesEdited else {
+            self.refreshNoteDocument()
+            return
+        }
         self.isSavingNote = true
         do {
             let saved = try self.noteRepository.save(
                 reference: self.reference,
-                title: self.title,
-                notes: self.notes
+                title: self.titleEdited ? self.title : nil,
+                notes: self.notesEdited ? self.notes : nil
             )
+            self.titleEdited = false
+            self.notesEdited = false
+            self.title = saved.title
+            self.notes = saved.notes
+            self.applyGeneratedNotes(from: saved)
             self.noteSaveError = nil
             self.lastSavedAt = saved.updatedAt
             self.lastNoteUpdatedAt = saved.updatedAt
@@ -374,12 +387,12 @@ final class TranscriptPreviewStore: ObservableObject {
     private func refreshNoteDocument() {
         guard !self.isSavingNote,
               let note = self.noteRepository.loadIfExists(baseName: self.reference.baseName),
-              note.updatedAt > self.lastNoteUpdatedAt
+              note.updatedAt > self.lastNoteUpdatedAt || note.title != self.title
         else {
             return
         }
-        self.title = note.title
-        self.notes = note.notes
+        if !self.titleEdited { self.title = note.title }
+        if !self.notesEdited { self.notes = note.notes }
         self.applyGeneratedNotes(from: note)
         self.calendarContext = note.calendarContext
         self.latestGoogleDocsExport = note.googleDocsExports?.last

@@ -1,0 +1,29 @@
+{
+  "manifest_version": 3,
+  "name": "WhisperBar for Google Meet",
+  "version": "1.0.0",
+  "description": "Tells WhisperBar which microphone Google Meet uses, when you mute, and when you leave the call.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEArwey9XtQ9R2xQf82JNyDbPvvmCiBWjh8Wf/j0Hse2y4l6xUqh1gvDkONuMJbymZdScm//LiaaslRd6mM64sG7eqsLj/XxAEoL9FbKT302WWC+MkEn3aiPMTaxtYBl40DpiARBt9rUSZsTDxAeLdfM5qGFpU37LYWD/LtwOCjC6EfWE3lT9k1xyP6UzL7JyXfeaZhMNvx5lFNk3hDZdyZPlm2N85iidhLwCfHf820dOSHh67W5RfW97JtzxEX3YXvze+aKC3zD5Ulv/TBLfX7esnCjm+quaS1Z/ohzo0inK5WDGiyWf+CBpWAnyLx/cbDMzKHYjmzwVtchFDzOXNKrQIDAQAB",
+  "minimum_chrome_version": "111",
+  "permissions": ["storage"],
+  "host_permissions": ["http://127.0.0.1:47842/*"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "WhisperBar for Google Meet"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://meet.google.com/*"],
+      "js": ["meet-microphone.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": ["https://meet.google.com/*"],
+      "js": ["meet-content.js"],
+      "run_at": "document_start"
+    }
+  ]
+}

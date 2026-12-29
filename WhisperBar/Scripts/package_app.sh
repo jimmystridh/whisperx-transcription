@@ -10,6 +10,7 @@ cd "$PROJECT_DIR"
 
 echo "Building release binary..."
 swift build -c release
+BIN_DIR="$(swift build -c release --show-bin-path)"
 
 echo "Creating app bundle..."
 rm -rf "$APP_BUNDLE"
@@ -18,7 +19,7 @@ rm -rf "$APP_BUNDLE"
 mkdir -p "$APP_BUNDLE/Contents/MacOS"
 mkdir -p "$APP_BUNDLE/Contents/Resources"
 
-cp ".build/release/$APP_NAME" "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
+cp "$BIN_DIR/$APP_NAME" "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
 
 # Create Info.plist
 cat > "$APP_BUNDLE/Contents/Info.plist" << 'EOF'
@@ -45,7 +46,7 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << 'EOF'
     <key>LSUIElement</key>
     <true/>
     <key>NSMicrophoneUsageDescription</key>
-    <string>WhisperBar records your microphone together with meeting audio for transcription.</string>
+    <string>WhisperBar records your microphone for on-demand and meeting transcription.</string>
     <key>NSCalendarsFullAccessUsageDescription</key>
     <string>WhisperBar reads your calendar to identify recorded meetings and attach their title, organizer, and invitees to your meeting notes.</string>
     <key>NSCalendarsUsageDescription</key>

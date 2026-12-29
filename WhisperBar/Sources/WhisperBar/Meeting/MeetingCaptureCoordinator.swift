@@ -6,7 +6,7 @@ import OSLog
 
 @MainActor
 protocol MeetingDetecting: AnyObject {
-    func detectMeeting() async throws -> MeetingCaptureTarget?
+    func detectMeeting(activeTarget: MeetingCaptureTarget?) async throws -> MeetingCaptureTarget?
 }
 
 @MainActor
@@ -97,6 +97,13 @@ enum MeetingCaptureState: Equatable, Sendable {
     case recording(MeetingCaptureTarget, startedAt: Date)
     case finishing(MeetingCaptureTarget)
     case error(String)
+
+    var target: MeetingCaptureTarget? {
+        switch self {
+        case let .starting(target), let .recording(target, _), let .finishing(target): target
+        case .stopped, .monitoring, .error: nil
+        }
+    }
 }
 
 @MainActor
@@ -114,6 +121,9 @@ final class MeetingCaptureCoordinator: ObservableObject {
     private var presenceTracker: MeetingPresenceTracker
     private var monitorTask: Task<Void, Never>?
     private var permissionTask: Task<Void, Never>?
+    private var recordingStartTask: Task<Void, Never>?
+    private var detectionRevision = 0
+    private var hasManualRecordingError = false
     private var suppressedMeetingIdentity: String?
     private var completedInitialScan = false
 
@@ -127,12 +137,7 @@ final class MeetingCaptureCoordinator: ObservableObject {
     }
 
     var currentTarget: MeetingCaptureTarget? {
-        switch self.state {
-        case let .starting(target), let .recording(target, _), let .finishing(target):
-            target
-        case .stopped, .monitoring, .error:
-            nil
-        }
+        self.state.target
     }
 
     init(
@@ -179,7 +184,9 @@ final class MeetingCaptureCoordinator: ObservableObject {
 
         self.permissionTask?.cancel()
         self.permissionTask = nil
-        self.state = .monitoring
+        if self.currentTarget == nil, !self.hasManualRecordingError {
+            self.state = .monitoring
+        }
         self.logger.info("Automatic meeting detection started")
         self.monitorTask = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -195,10 +202,22 @@ final class MeetingCaptureCoordinator: ObservableObject {
     }
 
     func stopMonitoring(deliverRecording: Bool = true) async {
+        self.detectionRevision += 1
         self.monitorTask?.cancel()
         self.monitorTask = nil
         self.permissionTask?.cancel()
         self.permissionTask = nil
+        self.presenceTracker.reset()
+        self.suppressedMeetingIdentity = nil
+        self.completedInitialScan = false
+
+        if self.currentTarget?.isManual == true, deliverRecording { return }
+        if case .finishing = self.state { return }
+
+        if let recordingStartTask = self.recordingStartTask {
+            if !deliverRecording { recordingStartTask.cancel() }
+            await recordingStartTask.value
+        }
 
         if self.recorder.isRecording {
             if deliverRecording {
@@ -207,24 +226,46 @@ final class MeetingCaptureCoordinator: ObservableObject {
                 await self.discardRecording()
             }
         }
-        self.presenceTracker.reset()
-        self.suppressedMeetingIdentity = nil
-        self.state = .stopped
-        self.completedInitialScan = false
+        if self.currentTarget == nil {
+            self.hasManualRecordingError = false
+            self.state = self.isMonitoring ? .monitoring : .stopped
+        }
         self.logger.info("Automatic meeting detection stopped")
     }
 
+    func startManualRecording(microphone: MicrophoneDevice?, includeSystemAudio: Bool) async {
+        guard self.currentTarget == nil else { return }
+        if includeSystemAudio, !self.screenCaptureAccessGranted(), !self.requestScreenCaptureAccess() {
+            self.hasManualRecordingError = true
+            self.state = .error("Screen & System Audio Recording access is required to include system audio.")
+            return
+        }
+
+        self.detectionRevision += 1
+        if let activeTarget = self.presenceTracker.activeTarget {
+            self.suppressedMeetingIdentity = activeTarget.meetingIdentity
+        }
+        self.presenceTracker.reset()
+        await self.startRecording(target: .manual(
+            microphone: microphone,
+            includeSystemAudio: includeSystemAudio
+        ))
+    }
+
     func stopRecording() async {
-        guard self.recorder.isRecording else { return }
+        guard self.isRecording else { return }
         await self.finishRecording(deliverRecording: true)
     }
 
     func abortRecording() async {
-        guard self.recorder.isRecording else { return }
+        guard self.isRecording else { return }
         await self.discardRecording()
     }
 
     func retryDetection() {
+        guard self.currentTarget == nil else { return }
+        self.hasManualRecordingError = false
+        self.detectionRevision += 1
         self.permissionTask?.cancel()
         self.permissionTask = nil
         self.suppressedMeetingIdentity = nil
@@ -237,8 +278,13 @@ final class MeetingCaptureCoordinator: ObservableObject {
     }
 
     func scanNow() async {
+        guard self.canScan else { return }
+        let revision = self.detectionRevision
         do {
-            let detectedTarget = try await self.detector.detectMeeting()
+            let detectedTarget = try await self.detector.detectMeeting(
+                activeTarget: self.presenceTracker.activeTarget
+            )
+            guard self.canScan, revision == self.detectionRevision else { return }
             if !self.completedInitialScan {
                 self.completedInitialScan = true
                 self.logger.info("Meeting window scan is active")
@@ -252,7 +298,7 @@ final class MeetingCaptureCoordinator: ObservableObject {
             }
 
             guard let event = self.presenceTracker.observe(detectedTarget) else {
-                if !self.recorder.isRecording, self.state != .monitoring {
+                if !self.recorder.isRecording, self.state != .monitoring, !self.hasManualRecordingError {
                     self.state = .monitoring
                 }
                 return
@@ -265,12 +311,23 @@ final class MeetingCaptureCoordinator: ObservableObject {
                 await self.finishRecording(deliverRecording: true)
             }
         } catch {
+            guard self.canScan, revision == self.detectionRevision else { return }
             if Self.isScreenCapturePermissionDenied(error) {
                 self.suspendForScreenCapturePermission()
                 return
             }
             self.logger.error("Meeting detection failed: \(error.localizedDescription, privacy: .public)")
-            self.state = .error(error.localizedDescription)
+            if !self.isRecording, !self.hasManualRecordingError {
+                self.state = .error(error.localizedDescription)
+            }
+        }
+    }
+
+    private var canScan: Bool {
+        guard !Task.isCancelled, self.currentTarget?.isManual != true else { return false }
+        switch self.state {
+        case .starting, .finishing: return false
+        default: return true
         }
     }
 
@@ -283,7 +340,9 @@ final class MeetingCaptureCoordinator: ObservableObject {
     private func suspendForScreenCapturePermission() {
         let message = "Screen & System Audio Recording access is required. WhisperBar will resume automatically after it is enabled in System Settings."
         self.logger.error("Meeting detection stopped because screen capture access was denied")
-        self.state = .error(message)
+        if self.currentTarget == nil, !self.hasManualRecordingError {
+            self.state = .error(message)
+        }
         self.monitorTask?.cancel()
         self.monitorTask = nil
         self.waitForScreenCapturePermission()
@@ -312,34 +371,48 @@ final class MeetingCaptureCoordinator: ObservableObject {
     }
 
     private func startRecording(target: MeetingCaptureTarget) async {
+        guard self.currentTarget == nil else { return }
+        self.hasManualRecordingError = false
         self.warning = nil
         self.state = .starting(target)
-        self.logger.info("Detected \(target.displayName, privacy: .public); starting audio capture")
-        do {
-            try await self.recorder.start(target: target)
-            self.state = .recording(target, startedAt: Date())
-            self.logger.info("Recording \(target.displayName, privacy: .public)")
-        } catch {
-            self.presenceTracker.reset()
-            self.suppressedMeetingIdentity = target.meetingIdentity
-            self.state = .error(error.localizedDescription)
-            self.logger.error("Could not start meeting capture: \(error.localizedDescription, privacy: .public)")
+        self.logger.notice("Starting \(target.displayName, privacy: .public) audio capture")
+        let task = Task { @MainActor in
+            defer { self.recordingStartTask = nil }
+            do {
+                try Task.checkCancellation()
+                try await self.recorder.start(target: target)
+                try Task.checkCancellation()
+                self.state = .recording(target, startedAt: Date())
+                self.logger.notice("Recording \(target.displayName, privacy: .public)")
+            } catch is CancellationError {
+                if self.recorder.isRecording { await self.recorder.abort() }
+                self.state = self.isMonitoring ? .monitoring : .stopped
+            } catch {
+                self.presenceTracker.reset()
+                if !target.isManual { self.suppressedMeetingIdentity = target.meetingIdentity }
+                self.hasManualRecordingError = target.isManual
+                self.state = .error(error.localizedDescription)
+                self.logger.error("Could not start audio capture: \(error.localizedDescription, privacy: .public)")
+            }
         }
+        self.recordingStartTask = task
+        await task.value
     }
 
     private func finishRecording(deliverRecording: Bool) async {
         guard let target = self.currentTarget ?? self.presenceTracker.activeTarget else { return }
         self.state = .finishing(target)
-        self.logger.info("Finishing \(target.displayName, privacy: .public) recording")
-        self.suppressedMeetingIdentity = target.meetingIdentity
+        self.logger.notice("Finishing \(target.displayName, privacy: .public) recording")
+        if !target.isManual { self.suppressedMeetingIdentity = target.meetingIdentity }
         self.presenceTracker.reset()
 
         do {
             let recordingURL = try await self.recorder.stop()
-            if let summary = self.recorder.lastCaptureSummary,
+            if target.includesSystemAudio,
+               let summary = self.recorder.lastCaptureSummary,
                !summary.hasUsableSystemAudio
             {
-                self.warning = "No meeting audio was captured. The recording contains microphone audio only."
+                self.warning = "No system audio was captured. The recording contains microphone audio only."
                 self.logger.error(
                     "Meeting recording contains microphone audio only; no usable system audio was captured"
                 )
@@ -348,8 +421,9 @@ final class MeetingCaptureCoordinator: ObservableObject {
                 self.onRecordingReady(recordingURL)
             }
             self.state = self.isMonitoring ? .monitoring : .stopped
-            self.logger.info("Meeting recording ready: \(recordingURL.lastPathComponent, privacy: .public)")
+            self.logger.notice("Meeting recording ready: \(recordingURL.lastPathComponent, privacy: .public)")
         } catch {
+            self.hasManualRecordingError = target.isManual
             self.state = .error(error.localizedDescription)
             self.logger.error("Could not finish meeting capture: \(error.localizedDescription, privacy: .public)")
         }
@@ -359,7 +433,7 @@ final class MeetingCaptureCoordinator: ObservableObject {
         guard let target = self.currentTarget ?? self.presenceTracker.activeTarget else { return }
         self.state = .finishing(target)
         self.logger.info("Aborting \(target.displayName, privacy: .public) recording")
-        self.suppressedMeetingIdentity = target.meetingIdentity
+        if !target.isManual { self.suppressedMeetingIdentity = target.meetingIdentity }
         self.presenceTracker.reset()
         await self.recorder.abort()
         self.state = self.isMonitoring ? .monitoring : .stopped

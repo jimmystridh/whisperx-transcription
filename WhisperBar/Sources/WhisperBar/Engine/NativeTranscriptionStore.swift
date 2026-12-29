@@ -1,3 +1,4 @@
+import AppKit
 import Combine
 import Foundation
 import OSLog
@@ -26,15 +27,22 @@ final class NativeTranscriptionStore: ObservableObject {
     private(set) var liveMeetingTranscriber: LiveMeetingTranscriber!
     let modelManager: ModelManager
     let calendarService: MeetingCalendarService
+    let browserMeetingBridge = BrowserMeetingBridge()
     private let automaticMeetingNotesCoordinator: AutomaticMeetingNotesCoordinator
+    private let recordingWorkflow: RecordingWorkflowCoordinator
+    private let paths: AppPaths
 
     private var cancellables = Set<AnyCancellable>()
     private var recordingNotificationReference: TranscriptNoteReference?
     private var activeRecordingTarget: MeetingCaptureTarget?
     private var activeRecordingStartedAt: Date?
+    private var appliedMeetingIdentity: MeetingIdentity?
     private let logger = Logger(subsystem: "com.whisperx.whisperbar", category: "lifecycle")
 
     init(paths: AppPaths = .live) {
+        self.paths = paths
+        self.recordingWorkflow = paths.projectRoot == AppPaths.live.projectRoot
+            ? .shared : RecordingWorkflowCoordinator(paths: paths)
         self.automaticMeetingRecordingEnabled = UserDefaults.standard.object(
             forKey: "automaticMeetingRecordingEnabled"
         ) as? Bool ?? true
@@ -72,7 +80,34 @@ final class NativeTranscriptionStore: ObservableObject {
         }
         self.pipeline.onFinalTranscript = { [weak self] transcript in
             guard let self, self.pipeline.settings.enableAutomaticMeetingNotes else { return }
+            if self.pipeline.settings.enableAutomaticRecordingClassification {
+                guard let reference = Self.noteReference(for: transcript),
+                      TranscriptNoteRepository(paths: self.paths).loadIfExists(baseName: reference.baseName)?
+                          .recordingClassification?.kind == .meeting else { return }
+            }
             self.automaticMeetingNotesCoordinator.generateIfNeeded(for: transcript)
+        }
+        self.pipeline.onNewRecordingFinalized = { [weak self] transcript, archive in
+            guard let self, self.pipeline.settings.enableAutomaticRecordingClassification else { return }
+            guard let reference = Self.noteReference(for: transcript) else {
+                self.pipeline.warning = "Recording saved, but Luna needs a structured final transcript."
+                return
+            }
+            let language = MeetingNotesLanguage.defaultLanguage(forTranscriptLanguage: transcript.language)
+            let generateNotes = self.pipeline.settings.enableAutomaticMeetingNotes
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                do {
+                    try await self.recordingWorkflow.processNewRecording(
+                        reference: reference, archivedURL: archive, language: language,
+                        automaticallyGenerateNotes: generateNotes
+                    )
+                } catch is CancellationError {
+                    return
+                } catch {
+                    self.pipeline.warning = "Recording saved, but its workflow needs attention: \(error.localizedDescription)"
+                }
+            }
         }
         automaticMeetingNotesCoordinator.onNotesChanged = { [weak self] in
             self?.historyRevision += 1
@@ -88,9 +123,15 @@ final class NativeTranscriptionStore: ObservableObject {
             liveAudioBuffer: liveAudioBuffer,
             liveTranscriber: liveMeetingTranscriber
         )
+        let browserMeetingBridge = self.browserMeetingBridge
+        meetingRecorder.microphoneStateProvider = { [weak browserMeetingBridge] target in
+            MeetingMicrophoneState.forTarget(target, reports: browserMeetingBridge?.reports ?? [])
+        }
         self.meetingRecorder = meetingRecorder
         self.meetingCapture = MeetingCaptureCoordinator(
-            detector: MeetingDetector(),
+            detector: MeetingDetector(browserReports: { [weak browserMeetingBridge] in
+                browserMeetingBridge?.reports ?? []
+            }),
             recorder: meetingRecorder
         ) { [weak self] recordingURL in
             self?.pipeline.enqueue(recordingURL)
@@ -152,7 +193,11 @@ final class NativeTranscriptionStore: ObservableObject {
             .sink { [weak self] state in
                 guard let self else { return }
                 self.handleMeetingStateChange(state)
-                if let meetingName = self.activeMeetingName {
+                if let meetingName = Self.activeMeetingName(
+                    captureTarget: state.target,
+                    meetingName: self.liveMeetingTranscriber.meetingName,
+                    calendarTitle: self.liveMeetingTranscriber.calendarContext?.title
+                ) {
                     self.status = .recordingMeeting(meetingName)
                 } else if self.pipeline.isProcessing, let currentFile = self.pipeline.currentFile {
                     self.status = .transcribing(
@@ -161,7 +206,7 @@ final class NativeTranscriptionStore: ObservableObject {
                     )
                 } else if let error = self.pipeline.error {
                     self.status = .error(error)
-                } else if let meetingError = self.meetingCaptureError {
+                } else if case let .error(meetingError) = state {
                     self.status = .error(meetingError)
                 } else {
                     self.status = .idle
@@ -172,7 +217,7 @@ final class NativeTranscriptionStore: ObservableObject {
         self.calendarService.$connectionState
             .sink { [weak self] state in
                 guard let self, state.isConnected else { return }
-                self.enrichActiveRecordingFromCalendar()
+                self.enrichActiveRecording()
             }
             .store(in: &self.cancellables)
 
@@ -191,6 +236,20 @@ final class NativeTranscriptionStore: ObservableObject {
 
         self.meetingRecorder.$audioLevels
             .assign(to: &self.$meetingAudioLevels)
+
+        self.browserMeetingBridge.$reports
+            .sink { [weak self] reports in
+                guard let self else { return }
+                if let target = self.meetingRecorder.currentTarget {
+                    self.meetingRecorder.updateMicrophone(.forTarget(target, reports: reports))
+                }
+                if let target = self.activeRecordingTarget,
+                   self.meetingIdentity(for: target, reports: reports) != self.appliedMeetingIdentity
+                {
+                    self.enrichActiveRecording(reports: reports)
+                }
+            }
+            .store(in: &self.cancellables)
     }
 
     func start() {
@@ -200,6 +259,7 @@ final class NativeTranscriptionStore: ObservableObject {
             try self.fileWatcher.startWatching()
             self.isReady = true
             self.logger.notice("Incoming file watcher started")
+            self.browserMeetingBridge.start()
             if self.automaticMeetingRecordingEnabled {
                 self.meetingCapture.startMonitoring()
             }
@@ -210,10 +270,37 @@ final class NativeTranscriptionStore: ObservableObject {
         }
     }
 
+    func openRecordingRules() {
+        do {
+            let url = try RecordingRuleSet.prepareFile(paths: self.paths)
+            let workspace = NSWorkspace.shared
+            if let editor = workspace.urlForApplication(withBundleIdentifier: "com.apple.TextEdit") {
+                workspace.open([url], withApplicationAt: editor, configuration: NSWorkspace.OpenConfiguration()) { [weak self] _, error in
+                    guard let error else { return }
+                    Task { @MainActor in
+                        self?.pipeline.warning = "Could not open recording rules: \(error.localizedDescription)"
+                    }
+                }
+            } else if !workspace.open(url) {
+                throw CocoaError(.fileReadUnknown)
+            }
+        } catch {
+            self.pipeline.warning = "Could not open recording rules: \(error.localizedDescription)"
+        }
+    }
+
+    private static func noteReference(for transcript: Transcript) -> TranscriptNoteReference? {
+        guard let artifacts = try? TranscriptArtifacts.resolve(
+            startingAt: URL(fileURLWithPath: transcript.transcriptPath)
+        ) else { return nil }
+        return TranscriptNoteReference(transcript: transcript, artifacts: artifacts)
+    }
+
     func stop() async {
         guard !self.isStopping else { return }
         self.isStopping = true
         self.fileWatcher.stopWatching()
+        self.browserMeetingBridge.stop()
         await self.meetingCapture.stopMonitoring(deliverRecording: false)
         self.pipeline.cancelAll()
         self.isReady = false
@@ -240,6 +327,17 @@ final class NativeTranscriptionStore: ObservableObject {
         }
     }
 
+    func startManualRecording(microphone: MicrophoneDevice?, includeSystemAudio: Bool) {
+        guard self.isReady, !self.isStopping else { return }
+        Task { @MainActor [weak self] in
+            guard let self, self.isReady, !self.isStopping else { return }
+            await self.meetingCapture.startManualRecording(
+                microphone: microphone,
+                includeSystemAudio: includeSystemAudio
+            )
+        }
+    }
+
     func stopMeetingRecording() async {
         await self.meetingCapture.stopRecording()
     }
@@ -255,17 +353,24 @@ final class NativeTranscriptionStore: ObservableObject {
     func requestStatus() async {}
 
     private var activeMeetingName: String? {
-        if let title = self.liveMeetingTranscriber.calendarContext?.title,
-           !title.isEmpty
-        {
-            return title
-        }
-        return switch self.meetingCapture.state {
-        case let .starting(target), let .recording(target, _), let .finishing(target):
-            target.displayName
-        case .stopped, .monitoring, .error:
-            nil
-        }
+        Self.activeMeetingName(
+            captureTarget: self.meetingCapture.currentTarget,
+            meetingName: self.liveMeetingTranscriber.meetingName,
+            calendarTitle: self.liveMeetingTranscriber.calendarContext?.title
+        )
+    }
+
+    nonisolated static func activeMeetingName(
+        captureTarget: MeetingCaptureTarget?,
+        meetingName: String? = nil,
+        calendarTitle: String?
+    ) -> String? {
+        guard let captureTarget else { return nil }
+        if captureTarget.isManual { return captureTarget.displayName }
+        return [meetingName, calendarTitle]
+            .compactMap(\.self)
+            .first { !$0.isEmpty }
+            ?? captureTarget.displayName
     }
 
     private var meetingCaptureError: String? {
@@ -285,7 +390,7 @@ final class NativeTranscriptionStore: ObservableObject {
             }
             self.activeRecordingTarget = target
             self.activeRecordingStartedAt = startedAt
-            self.enrichActiveRecordingFromCalendar()
+            self.enrichActiveRecording()
 
         case .finishing, .monitoring, .stopped, .error:
             if let reference = self.recordingNotificationReference {
@@ -294,21 +399,38 @@ final class NativeTranscriptionStore: ObservableObject {
             self.recordingNotificationReference = nil
             self.activeRecordingTarget = nil
             self.activeRecordingStartedAt = nil
+            self.appliedMeetingIdentity = nil
 
         case .starting:
             break
         }
     }
 
-    private func enrichActiveRecordingFromCalendar() {
+    private func meetingIdentity(
+        for target: MeetingCaptureTarget,
+        reports: [BrowserMeetReport]
+    ) -> MeetingIdentity? {
+        MeetingIdentity.googleMeet(
+            target: target,
+            report: BrowserMeetMatcher.callReport(for: target, in: reports)
+        )
+    }
+
+    private func enrichActiveRecording(reports: [BrowserMeetReport]? = nil) {
         guard let target = self.activeRecordingTarget,
+              !target.isManual,
               let startedAt = self.activeRecordingStartedAt,
               let reference = self.liveMeetingTranscriber.noteReference
         else {
             return
         }
 
-        let context = self.calendarService.meetingContext(for: target, at: startedAt)
+        let identity = self.meetingIdentity(for: target, reports: reports ?? self.browserMeetingBridge.reports)
+        self.appliedMeetingIdentity = identity
+        if let meetingName = identity?.meetingName {
+            self.liveMeetingTranscriber.applyMeetingName(meetingName)
+        }
+        let context = self.calendarService.meetingContext(for: target, at: startedAt, identity: identity)
         if let context {
             self.liveMeetingTranscriber.applyCalendarContext(context)
         }
@@ -317,7 +439,7 @@ final class NativeTranscriptionStore: ObservableObject {
             .map(\.displayName) ?? []
         NotificationManager.shared.notifyRecordingStarted(
             reference: reference,
-            meetingName: context?.title ?? target.displayName,
+            meetingName: identity?.meetingName ?? context?.title ?? target.displayName,
             participantNames: participantNames
         )
         self.recordingNotificationReference = reference

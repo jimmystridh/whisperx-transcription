@@ -223,6 +223,7 @@ struct CodexMeetingNotesGenerator: MeetingNotesGenerating {
         let configuration = CodexConfiguration(
             codexBinary: self.codexBinary,
             workingDirectory: FileManager.default.temporaryDirectory,
+            environment: CodexAppEnvironment.forExecutable(self.codexBinary),
             clientName: "whisperbar",
             clientTitle: "WhisperBar Meeting Notes"
         )
@@ -280,6 +281,7 @@ struct MeetingNotesService: Sendable {
         self.generator = generator
     }
 
+    @MainActor
     func generate(
         reference: TranscriptNoteReference,
         language: MeetingNotesLanguage

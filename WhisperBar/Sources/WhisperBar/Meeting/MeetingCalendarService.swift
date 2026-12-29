@@ -227,8 +227,11 @@ enum CalendarMeetingMatcher {
         candidates: [CalendarEventCandidate],
         target: MeetingCaptureTarget,
         at meetingStart: Date,
+        identity: MeetingIdentity? = nil,
         currentUserNames: [String] = [NSFullUserName(), NSUserName()]
     ) -> CalendarEventCandidate? {
+        guard !target.isManual else { return nil }
+        let identity = identity ?? MeetingIdentity.googleMeet(target: target, report: nil)
         let eligible = candidates.filter {
             !$0.isAllDay
                 && $0.endDate >= meetingStart.addingTimeInterval(-15 * 60)
@@ -237,6 +240,8 @@ enum CalendarMeetingMatcher {
                     for: $0,
                     currentUserNames: currentUserNames
                 ).shouldNotify
+                && self.looksLikeMeeting($0, identity: identity)
+                && !self.pointsToAnotherGoogleMeet($0, identity: identity)
         }
         let scored = eligible.map { candidate in
             (
@@ -244,6 +249,7 @@ enum CalendarMeetingMatcher {
                 self.score(
                     candidate,
                     target: target,
+                    identity: identity,
                     at: meetingStart,
                     currentUserNames: currentUserNames
                 )
@@ -266,6 +272,7 @@ enum CalendarMeetingMatcher {
     private static func score(
         _ candidate: CalendarEventCandidate,
         target: MeetingCaptureTarget,
+        identity: MeetingIdentity?,
         at meetingStart: Date,
         currentUserNames: [String]
     ) -> Int {
@@ -278,9 +285,10 @@ enum CalendarMeetingMatcher {
             score += 120
         }
 
-        if let meetingCode = self.meetingCode(from: target.windowTitle),
-           details.contains(meetingCode.lowercased())
-        {
+        if self.containsMeetingCode(candidate, identity: identity) {
+            score += 180
+        }
+        if self.hasMeetingName(candidate, identity: identity) {
             score += 180
         }
 
@@ -351,15 +359,56 @@ enum CalendarMeetingMatcher {
         case .zoom: ["zoom.us"]
         case .webex: ["webex.com"]
         case .slackHuddle: ["app.slack.com", "slack.com"]
+        case .manual: []
         }
     }
 
-    private static func meetingCode(from title: String) -> String? {
-        let range = title.range(
-            of: #"[a-zA-Z]{3}-[a-zA-Z]{4}-[a-zA-Z]{3}"#,
-            options: .regularExpression
-        )
-        return range.map { String(title[$0]) }
+    private static func looksLikeMeeting(
+        _ candidate: CalendarEventCandidate,
+        identity: MeetingIdentity?
+    ) -> Bool {
+        candidate.meetingURL != nil
+            || !candidate.participants.isEmpty
+            || MeetingSoftware.allCases.contains {
+                self.containsSoftwareConference(candidate.searchableDetails.lowercased(), software: $0)
+            }
+            || self.containsMeetingCode(candidate, identity: identity)
+            || self.hasMeetingName(candidate, identity: identity)
+    }
+
+    private static func pointsToAnotherGoogleMeet(
+        _ candidate: CalendarEventCandidate,
+        identity: MeetingIdentity?
+    ) -> Bool {
+        guard let meetingCode = identity?.meetingCode,
+              let candidateCode = [candidate.meetingURL?.absoluteString, candidate.searchableDetails]
+                  .compactMap(\.self)
+                  .filter({ $0.localizedCaseInsensitiveContains("meet.google.com/") })
+                  .lazy
+                  .compactMap(GoogleMeetTitle.meetingCode(in:))
+                  .first
+        else {
+            return false
+        }
+        return candidateCode != meetingCode
+    }
+
+    private static func containsMeetingCode(
+        _ candidate: CalendarEventCandidate,
+        identity: MeetingIdentity?
+    ) -> Bool {
+        guard let meetingCode = identity?.meetingCode else { return false }
+        return candidate.searchableDetails.lowercased().contains(meetingCode)
+            || candidate.meetingURL?.absoluteString.lowercased().contains(meetingCode) == true
+    }
+
+    private static func hasMeetingName(
+        _ candidate: CalendarEventCandidate,
+        identity: MeetingIdentity?
+    ) -> Bool {
+        guard let meetingName = identity?.meetingName else { return false }
+        return candidate.title.trimmingCharacters(in: .whitespaces)
+            .compare(meetingName, options: .caseInsensitive) == .orderedSame
     }
 }
 
@@ -438,7 +487,8 @@ final class MeetingCalendarService: ObservableObject {
 
     func meetingContext(
         for target: MeetingCaptureTarget,
-        at meetingStart: Date
+        at meetingStart: Date,
+        identity: MeetingIdentity? = nil
     ) -> CalendarMeetingContext? {
         guard EKEventStore.authorizationStatus(for: .event) == .fullAccess else { return nil }
         let calendars = self.eventStore.calendars(for: .event)
@@ -453,7 +503,8 @@ final class MeetingCalendarService: ObservableObject {
         let match = CalendarMeetingMatcher.bestMatch(
             candidates: candidates,
             target: target,
-            at: meetingStart
+            at: meetingStart,
+            identity: identity
         )?.context
         if let match {
             self.logger.notice("Matched recording to calendar event: \(match.title, privacy: .public)")

@@ -61,6 +61,10 @@ struct MeetingAudioLevels: Equatable, Sendable {
 @MainActor
 final class MeetingAudioRecorder: ObservableObject {
     @Published private(set) var audioLevels = MeetingAudioLevels.silent
+    @Published private(set) var microphoneState = MeetingMicrophoneState.systemDefault
+    @Published private(set) var recordingMicrophone: MicrophoneDevice?
+
+    var microphoneStateProvider: (@MainActor (MeetingCaptureTarget) -> MeetingMicrophoneState)?
 
     private let paths: AppPaths
     private let liveAudioBuffer: LiveMeetingAudioBuffer?
@@ -72,6 +76,9 @@ final class MeetingAudioRecorder: ObservableObject {
     private var streamOutput: MeetingAudioStreamOutput?
     private var fallbackMicrophone: FallbackMicrophoneRecorder?
     private var levelReporter: MeetingAudioLevelReporter?
+    private let microphoneGate = MicrophoneGate()
+    private let liveMicrophoneFeed = LiveMicrophoneFeed()
+    private var microphoneSwitchTask: Task<Void, Never>?
     private var sessionDirectory: URL?
     private(set) var currentTarget: MeetingCaptureTarget?
     private(set) var startedAt: Date?
@@ -79,7 +86,7 @@ final class MeetingAudioRecorder: ObservableObject {
     private(set) var lastLiveDraftHandoff: LiveDraftHandoff?
 
     var isRecording: Bool {
-        self.stream != nil
+        self.currentTarget != nil
     }
 
     init(
@@ -100,8 +107,22 @@ final class MeetingAudioRecorder: ObservableObject {
         guard await Self.requestMicrophoneAccess() else {
             throw MeetingRecordingError.microphonePermissionDenied
         }
+        try Task.checkCancellation()
 
-        let resolved = try await Self.resolve(target: target)
+        let display = target.includesSystemAudio ? try await Self.resolveDisplay(target: target) : nil
+        try Task.checkCancellation()
+        let microphoneState = target.isManual ? .systemDefault : self.microphoneStateProvider?(target) ?? .systemDefault
+        let microphone: MicrophoneDevice?
+        if let selected = target.manualOptions?.microphone {
+            guard let available = MicrophoneDevices.inputDevices().first(where: { $0.uid == selected.uid }) else {
+                throw MeetingRecordingError.microphoneUnavailable(selected.name)
+            }
+            microphone = available
+        } else {
+            microphone = self.microphoneDevice(named: microphoneState.deviceName)
+        }
+        self.microphoneState = microphoneState
+        self.microphoneGate.isMuted = microphoneState.isMuted
         let sessionDirectory = self.paths.meetingCaptureTemp
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: sessionDirectory, withIntermediateDirectories: true)
@@ -118,9 +139,148 @@ final class MeetingAudioRecorder: ObservableObject {
             systemAudioURL: systemAudioURL,
             microphoneURL: microphoneURL,
             liveAudioBuffer: self.liveAudioBuffer,
-            levelReporter: levelReporter
+            levelReporter: levelReporter,
+            microphoneGate: self.microphoneGate,
+            liveMicrophoneFeed: self.liveMicrophoneFeed
         )
 
+        let stream = display.map { display in
+            SCStream(
+                filter: SCContentFilter(display: display, excludingApplications: [], exceptingWindows: []),
+                configuration: Self.streamConfiguration(
+                    microphone: microphone,
+                    captureMicrophone: !target.isManual
+                ),
+                delegate: streamOutput
+            )
+        }
+
+        do {
+            try stream?.addStreamOutput(
+                streamOutput,
+                type: .audio,
+                sampleHandlerQueue: self.captureQueue
+            )
+
+            let prefersStreamMicrophone: Bool
+            if #available(macOS 15, *), let stream, !target.isManual {
+                try stream.addStreamOutput(
+                    streamOutput,
+                    type: .microphone,
+                    sampleHandlerQueue: self.captureQueue
+                )
+                prefersStreamMicrophone = true
+            } else {
+                prefersStreamMicrophone = false
+            }
+
+            let startedAt = Date()
+            self.liveMicrophoneFeed.reset(
+                at: startedAt,
+                initialSource: prefersStreamMicrophone ? nil : .fallback
+            )
+            self.liveTranscriber?.startSession(target: target, startedAt: startedAt)
+            let fallbackMicrophone = FallbackMicrophoneRecorder(
+                url: fallbackMicrophoneURL,
+                liveAudioBuffer: self.liveAudioBuffer,
+                levelReporter: levelReporter,
+                microphoneGate: self.microphoneGate,
+                liveMicrophoneFeed: self.liveMicrophoneFeed,
+                pinnedDeviceUID: target.isManual ? microphone?.uid : nil
+            )
+            try fallbackMicrophone.start(deviceID: microphone?.id)
+            self.fallbackMicrophone = fallbackMicrophone
+            self.recordingMicrophone = microphone
+
+            self.stream = stream
+            self.streamOutput = streamOutput
+            self.levelReporter = levelReporter
+            self.sessionDirectory = sessionDirectory
+            self.currentTarget = target
+            self.startedAt = startedAt
+            try await stream?.startCapture()
+            if !target.isManual {
+                self.updateMicrophone(self.microphoneStateProvider?(target) ?? .systemDefault)
+            }
+        } catch {
+            self.liveTranscriber?.cancelSession()
+            self.fallbackMicrophone?.stop()
+            self.fallbackMicrophone = nil
+            self.stream = nil
+            self.streamOutput = nil
+            self.levelReporter?.stop()
+            self.levelReporter = nil
+            self.audioLevels = .silent
+            self.resetMicrophone()
+            self.sessionDirectory = nil
+            self.currentTarget = nil
+            self.startedAt = nil
+            try? FileManager.default.removeItem(at: sessionDirectory)
+            throw error
+        }
+    }
+
+    func updateMicrophone(_ state: MeetingMicrophoneState) {
+        guard let target = self.currentTarget, !target.isManual, state != self.microphoneState else { return }
+        let deviceChanged = state.deviceName != self.microphoneState.deviceName
+        if state.isMuted != self.microphoneState.isMuted {
+            self.logger.notice(
+                "\(state.isMuted ? "Muting" : "Unmuting", privacy: .public) the recorded microphone to match Google Meet"
+            )
+        }
+        self.microphoneGate.isMuted = state.isMuted
+        self.microphoneState = state
+        guard deviceChanged else { return }
+
+        let previousSwitch = self.microphoneSwitchTask
+        self.microphoneSwitchTask = Task { @MainActor [weak self] in
+            await previousSwitch?.value
+            await self?.switchMicrophone(to: state.deviceName)
+        }
+    }
+
+    private func switchMicrophone(to deviceName: String?) async {
+        guard self.isRecording, let stream = self.stream else { return }
+        let microphone = self.microphoneDevice(named: deviceName)
+        guard microphone?.uid != self.recordingMicrophone?.uid else { return }
+
+        if #available(macOS 15, *) {
+            do {
+                try await stream.updateConfiguration(Self.streamConfiguration(microphone: microphone))
+            } catch {
+                self.logger.error("Could not switch the captured microphone: \(error.localizedDescription, privacy: .public)")
+            }
+        }
+        do {
+            try self.fallbackMicrophone?.switchDevice(to: microphone?.id ?? MicrophoneDevices.defaultInputDeviceID())
+        } catch {
+            self.logger.error("Could not switch the fallback microphone: \(error.localizedDescription, privacy: .public)")
+        }
+        self.recordingMicrophone = microphone
+        self.logger.notice("Recording microphone: \(microphone?.name ?? "system default", privacy: .public)")
+    }
+
+    private func microphoneDevice(named deviceName: String?) -> MicrophoneDevice? {
+        guard let deviceName else { return nil }
+        let device = MicrophoneDeviceMatcher.device(named: deviceName, in: MicrophoneDevices.inputDevices())
+        if device == nil {
+            self.logger.error("Google Meet microphone \(deviceName, privacy: .public) has no matching input device")
+        }
+        return device
+    }
+
+    private func resetMicrophone() {
+        self.microphoneSwitchTask?.cancel()
+        self.microphoneSwitchTask = nil
+        self.microphoneGate.isMuted = false
+        self.microphoneState = .systemDefault
+        self.recordingMicrophone = nil
+    }
+
+    private static func streamConfiguration(
+        microphone: MicrophoneDevice?,
+        captureMicrophone: Bool = true
+    ) -> SCStreamConfiguration {
         let configuration = SCStreamConfiguration()
         configuration.width = 2
         configuration.height = 2
@@ -132,68 +292,16 @@ final class MeetingAudioRecorder: ObservableObject {
         configuration.channelCount = 2
         configuration.excludesCurrentProcessAudio = true
         if #available(macOS 15, *) {
-            configuration.captureMicrophone = true
-        }
-
-        let filter = SCContentFilter(
-            display: resolved.display,
-            excludingApplications: [],
-            exceptingWindows: []
-        )
-        let stream = SCStream(filter: filter, configuration: configuration, delegate: streamOutput)
-
-        do {
-            try stream.addStreamOutput(
-                streamOutput,
-                type: .audio,
-                sampleHandlerQueue: self.captureQueue
-            )
-
-            if #available(macOS 15, *) {
-                try stream.addStreamOutput(
-                    streamOutput,
-                    type: .microphone,
-                    sampleHandlerQueue: self.captureQueue
-                )
+            configuration.captureMicrophone = captureMicrophone
+            if captureMicrophone {
+                configuration.microphoneCaptureDeviceID = microphone?.uid
             }
-
-            let startedAt = Date()
-            self.liveTranscriber?.startSession(target: target, startedAt: startedAt)
-            let fallbackMicrophone = FallbackMicrophoneRecorder(
-                url: fallbackMicrophoneURL,
-                liveAudioBuffer: self.liveAudioBuffer,
-                levelReporter: levelReporter
-            )
-            try fallbackMicrophone.start()
-            self.fallbackMicrophone = fallbackMicrophone
-
-            self.stream = stream
-            self.streamOutput = streamOutput
-            self.levelReporter = levelReporter
-            self.sessionDirectory = sessionDirectory
-            self.currentTarget = target
-            self.startedAt = startedAt
-            try await stream.startCapture()
-        } catch {
-            self.liveTranscriber?.cancelSession()
-            self.fallbackMicrophone?.stop()
-            self.fallbackMicrophone = nil
-            self.stream = nil
-            self.streamOutput = nil
-            self.levelReporter?.stop()
-            self.levelReporter = nil
-            self.audioLevels = .silent
-            self.sessionDirectory = nil
-            self.currentTarget = nil
-            self.startedAt = nil
-            try? FileManager.default.removeItem(at: sessionDirectory)
-            throw error
         }
+        return configuration
     }
 
     func stop() async throws -> URL {
-        guard let stream = self.stream,
-              let streamOutput = self.streamOutput,
+        guard let streamOutput = self.streamOutput,
               let target = self.currentTarget,
               let startedAt = self.startedAt,
               let sessionDirectory = self.sessionDirectory
@@ -202,7 +310,7 @@ final class MeetingAudioRecorder: ObservableObject {
         }
 
         do {
-            try await stream.stopCapture()
+            try await self.stream?.stopCapture()
         } catch {
             streamOutput.record(error: error)
         }
@@ -235,12 +343,14 @@ final class MeetingAudioRecorder: ObservableObject {
         self.levelReporter?.stop()
         self.levelReporter = nil
         self.audioLevels = .silent
+        self.resetMicrophone()
         self.sessionDirectory = nil
         self.currentTarget = nil
         self.startedAt = nil
 
         guard !parts.isEmpty else {
             self.lastLiveDraftHandoff = await self.liveTranscriber?.finishSession()
+            try? FileManager.default.removeItem(at: sessionDirectory)
             let error = streamOutput.captureError ?? MeetingRecordingError.noAudioCaptured
             throw error
         }
@@ -282,6 +392,7 @@ final class MeetingAudioRecorder: ObservableObject {
         self.levelReporter?.stop()
         self.levelReporter = nil
         self.audioLevels = .silent
+        self.resetMicrophone()
         self.sessionDirectory = nil
         self.currentTarget = nil
         self.startedAt = nil
@@ -293,11 +404,16 @@ final class MeetingAudioRecorder: ObservableObject {
         }
     }
 
-    private static func resolve(target: MeetingCaptureTarget) async throws -> ResolvedMeetingTarget {
+    private static func resolveDisplay(target: MeetingCaptureTarget) async throws -> SCDisplay {
         let content = try await SCShareableContent.excludingDesktopWindows(
             true,
             onScreenWindowsOnly: false
         )
+        if target.isManual {
+            guard let display = content.displays.first(where: { $0.displayID == CGMainDisplayID() })
+                ?? content.displays.first else { throw MeetingRecordingError.noDisplay }
+            return display
+        }
         guard let window = content.windows.first(where: { $0.windowID == target.windowID }) else {
             throw MeetingRecordingError.meetingWindowDisappeared
         }
@@ -306,7 +422,7 @@ final class MeetingAudioRecorder: ObservableObject {
             Self.intersectionArea(window.frame, lhs.frame) < Self.intersectionArea(window.frame, rhs.frame)
         }
         guard let display else { throw MeetingRecordingError.noDisplay }
-        return ResolvedMeetingTarget(display: display)
+        return display
     }
 
     private static func intersectionArea(_ lhs: CGRect, _ rhs: CGRect) -> CGFloat {
@@ -336,16 +452,14 @@ final class MeetingAudioRecorder: ObservableObject {
     }
 }
 
-private struct ResolvedMeetingTarget {
-    let display: SCDisplay
-}
-
 private final class MeetingAudioStreamOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     private let queue: DispatchQueue
     private let systemWriter: CapturedAudioFileWriter
     private let microphoneWriter: CapturedAudioFileWriter
     private let liveAudioBuffer: LiveMeetingAudioBuffer?
     private let levelReporter: MeetingAudioLevelReporter
+    private let microphoneGate: MicrophoneGate
+    private let liveMicrophoneFeed: LiveMicrophoneFeed
     private let errorLock = NSLock()
     private var storedError: Error?
 
@@ -358,13 +472,17 @@ private final class MeetingAudioStreamOutput: NSObject, SCStreamOutput, SCStream
         systemAudioURL: URL,
         microphoneURL: URL,
         liveAudioBuffer: LiveMeetingAudioBuffer? = nil,
-        levelReporter: MeetingAudioLevelReporter
+        levelReporter: MeetingAudioLevelReporter,
+        microphoneGate: MicrophoneGate,
+        liveMicrophoneFeed: LiveMicrophoneFeed
     ) {
         self.queue = queue
         self.systemWriter = CapturedAudioFileWriter(url: systemAudioURL)
         self.microphoneWriter = CapturedAudioFileWriter(url: microphoneURL)
         self.liveAudioBuffer = liveAudioBuffer
         self.levelReporter = levelReporter
+        self.microphoneGate = microphoneGate
+        self.liveMicrophoneFeed = liveMicrophoneFeed
     }
 
     func stream(
@@ -382,8 +500,14 @@ private final class MeetingAudioStreamOutput: NSObject, SCStreamOutput, SCStream
                     self.liveAudioBuffer?.append(buffer, source: .system)
                 }
             case .microphone:
-                if let buffer = try self.microphoneWriter.append(sampleBuffer) {
+                if let buffer = try self.microphoneWriter.append(
+                    sampleBuffer,
+                    silenced: self.microphoneGate.isMuted
+                ) {
                     self.levelReporter.record(buffer, source: .microphone)
+                    if self.liveMicrophoneFeed.accepts(.screenCapture) {
+                        self.liveAudioBuffer?.append(buffer, source: .microphone)
+                    }
                 }
             case .screen:
                 break
@@ -420,6 +544,7 @@ private final class MeetingAudioStreamOutput: NSObject, SCStreamOutput, SCStream
 private final class CapturedAudioFileWriter {
     private let url: URL
     private var file: AVAudioFile?
+    private var formatAdapter: AudioFormatAdapter?
     private var firstPresentationTime: CMTime?
     private var frameCount: AVAudioFramePosition = 0
     private var peakAmplitude: Float = 0
@@ -428,7 +553,7 @@ private final class CapturedAudioFileWriter {
         self.url = url
     }
 
-    func append(_ sampleBuffer: CMSampleBuffer) throws -> AVAudioPCMBuffer? {
+    func append(_ sampleBuffer: CMSampleBuffer, silenced: Bool = false) throws -> AVAudioPCMBuffer? {
         guard let formatDescription = CMSampleBufferGetFormatDescription(sampleBuffer),
               let streamDescription = CMAudioFormatDescriptionGetStreamBasicDescription(formatDescription),
               let format = AVAudioFormat(streamDescription: streamDescription)
@@ -456,19 +581,27 @@ private final class CapturedAudioFileWriter {
         guard status == noErr else {
             throw MeetingRecordingError.audioBufferCopyFailed(status)
         }
+        if silenced {
+            AudioBufferSilencer.silence(buffer)
+        }
 
         if self.file == nil {
-            self.file = try AVAudioFile(
+            let file = try AVAudioFile(
                 forWriting: self.url,
                 settings: format.settings,
                 commonFormat: format.commonFormat,
                 interleaved: format.isInterleaved
             )
+            self.file = file
+            self.formatAdapter = AudioFormatAdapter(outputFormat: file.processingFormat)
             self.firstPresentationTime = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         }
 
-        try self.file?.write(from: buffer)
-        self.frameCount += AVAudioFramePosition(sampleCount)
+        if let formatAdapter = self.formatAdapter {
+            let writable = try formatAdapter.adapt(buffer)
+            try self.file?.write(from: writable)
+            self.frameCount += AVAudioFramePosition(writable.frameLength)
+        }
         if let bufferPeak = AudioSignalMeter.peakAmplitude(in: buffer) {
             self.peakAmplitude = max(self.peakAmplitude, bufferPeak)
         }
@@ -599,9 +732,17 @@ private final class FallbackMicrophoneRecorder: @unchecked Sendable {
     private let engine = AVAudioEngine()
     private let lock = NSLock()
     private var file: AVAudioFile?
+    private var formatAdapter: AudioFormatAdapter?
     private var wroteFrames = false
     private let liveAudioBuffer: LiveMeetingAudioBuffer?
     private let levelReporter: MeetingAudioLevelReporter
+    private let microphoneGate: MicrophoneGate
+    private let liveMicrophoneFeed: LiveMicrophoneFeed
+    private let engineLock = NSRecursiveLock()
+    private let pinnedDeviceUID: String?
+    private var isRunning = false
+    private var isTapInstalled = false
+    private var configurationObserver: NSObjectProtocol?
 
     var capturedPart: CapturedMeetingAudioPart? {
         self.lock.withLock {
@@ -613,45 +754,162 @@ private final class FallbackMicrophoneRecorder: @unchecked Sendable {
     init(
         url: URL,
         liveAudioBuffer: LiveMeetingAudioBuffer? = nil,
-        levelReporter: MeetingAudioLevelReporter
+        levelReporter: MeetingAudioLevelReporter,
+        microphoneGate: MicrophoneGate,
+        liveMicrophoneFeed: LiveMicrophoneFeed,
+        pinnedDeviceUID: String? = nil
     ) {
         self.url = url
         self.liveAudioBuffer = liveAudioBuffer
         self.levelReporter = levelReporter
+        self.microphoneGate = microphoneGate
+        self.liveMicrophoneFeed = liveMicrophoneFeed
+        self.pinnedDeviceUID = pinnedDeviceUID
     }
 
-    func start() throws {
-        let input = self.engine.inputNode
-        let format = input.outputFormat(forBus: 0)
-        self.file = try AVAudioFile(
+    func start(deviceID: AudioDeviceID?) throws {
+        if let deviceID {
+            try self.selectInputDevice(deviceID)
+        }
+        let format = self.engine.inputNode.outputFormat(forBus: 0)
+        guard format.sampleRate > 0, format.channelCount > 0 else {
+            throw MeetingRecordingError.microphoneUnavailable(nil)
+        }
+        let file = try AVAudioFile(
             forWriting: self.url,
             settings: format.settings,
             commonFormat: format.commonFormat,
             interleaved: format.isInterleaved
         )
-
-        input.installTap(onBus: 0, bufferSize: 4096, format: format) { [weak self] buffer, _ in
-            guard let self else { return }
-            self.levelReporter.record(buffer, source: .microphone)
-            self.liveAudioBuffer?.append(buffer, source: .microphone)
-            self.lock.withLock {
-                do {
-                    try self.file?.write(from: buffer)
-                    self.wroteFrames = self.wroteFrames || buffer.frameLength > 0
-                } catch {
-                    self.wroteFrames = false
-                }
-            }
+        self.lock.withLock {
+            self.file = file
+            self.formatAdapter = AudioFormatAdapter(outputFormat: file.processingFormat)
         }
-        self.engine.prepare()
-        try self.engine.start()
+        try self.engineLock.withLock {
+            try self.startTap()
+            self.isRunning = true
+        }
+        self.configurationObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: self.engine,
+            queue: nil
+        ) { [weak self] _ in
+            self?.restartAfterConfigurationChange()
+        }
+    }
+
+    func switchDevice(to deviceID: AudioDeviceID?) throws {
+        guard let deviceID else { return }
+        try self.engineLock.withLock {
+            guard self.isRunning else { return }
+            self.removeTap()
+            self.engine.stop()
+            try self.selectInputDevice(deviceID)
+            try self.startTap()
+        }
     }
 
     func stop() {
-        self.engine.inputNode.removeTap(onBus: 0)
-        self.engine.stop()
+        if let configurationObserver = self.configurationObserver {
+            NotificationCenter.default.removeObserver(configurationObserver)
+            self.configurationObserver = nil
+        }
+        self.engineLock.withLock {
+            self.isRunning = false
+            self.removeTap()
+            self.engine.stop()
+        }
         self.lock.withLock {
             self.file = nil
+        }
+    }
+
+    private func restartAfterConfigurationChange() {
+        self.engineLock.withLock {
+            guard self.isRunning else { return }
+            self.removeTap()
+            if let pinnedDeviceUID {
+                guard let device = MicrophoneDevices.inputDevices().first(where: { $0.uid == pinnedDeviceUID })
+                else { return }
+                self.engine.stop()
+                guard (try? self.selectInputDevice(device.id)) != nil else { return }
+            }
+            try? self.startTap()
+        }
+    }
+
+    private func startTap() throws {
+        let input = self.engine.inputNode
+        let format = input.outputFormat(forBus: 0)
+        guard format.sampleRate > 0, format.channelCount > 0 else {
+            throw MeetingRecordingError.microphoneUnavailable(nil)
+        }
+        input.installTap(onBus: 0, bufferSize: 4096, format: format) { [weak self] buffer, _ in
+            self?.process(buffer)
+        }
+        self.isTapInstalled = true
+        self.engine.prepare()
+        do {
+            try self.engine.start()
+        } catch {
+            self.removeTap()
+            self.engine.stop()
+            throw error
+        }
+    }
+
+    private func removeTap() {
+        guard self.isTapInstalled else { return }
+        self.engine.inputNode.removeTap(onBus: 0)
+        self.isTapInstalled = false
+    }
+
+    private func process(_ buffer: AVAudioPCMBuffer) {
+        if self.microphoneGate.isMuted {
+            AudioBufferSilencer.silence(buffer)
+        }
+        self.levelReporter.record(buffer, source: .microphone)
+        if self.liveMicrophoneFeed.accepts(.fallback) {
+            self.liveAudioBuffer?.append(buffer, source: .microphone)
+        }
+        self.lock.withLock {
+            do {
+                guard let file = self.file, let formatAdapter = self.formatAdapter else { return }
+                try file.write(from: formatAdapter.adapt(buffer))
+                self.wroteFrames = self.wroteFrames || buffer.frameLength > 0
+            } catch {
+                self.wroteFrames = false
+            }
+        }
+    }
+
+    private func selectInputDevice(_ deviceID: AudioDeviceID) throws {
+        guard let audioUnit = self.engine.inputNode.audioUnit else {
+            throw MeetingRecordingError.microphoneSelectionFailed(kAudioUnitErr_Uninitialized)
+        }
+        var currentDevice: AudioDeviceID = 0
+        var currentSize = UInt32(MemoryLayout<AudioDeviceID>.size)
+        if AudioUnitGetProperty(
+            audioUnit,
+            kAudioOutputUnitProperty_CurrentDevice,
+            kAudioUnitScope_Global,
+            0,
+            &currentDevice,
+            &currentSize
+        ) == noErr, currentDevice == deviceID {
+            return
+        }
+        var deviceID = deviceID
+        let status = AudioUnitSetProperty(
+            audioUnit,
+            kAudioOutputUnitProperty_CurrentDevice,
+            kAudioUnitScope_Global,
+            0,
+            &deviceID,
+            UInt32(MemoryLayout<AudioDeviceID>.size)
+        )
+        guard status == noErr else {
+            throw MeetingRecordingError.microphoneSelectionFailed(status)
         }
     }
 }
@@ -732,11 +990,13 @@ enum MeetingRecordingError: LocalizedError {
     case alreadyRecording
     case notRecording
     case microphonePermissionDenied
+    case microphoneUnavailable(String?)
     case meetingWindowDisappeared
     case noDisplay
     case noAudioCaptured
     case unsupportedAudioFormat
     case audioBufferCopyFailed(OSStatus)
+    case microphoneSelectionFailed(OSStatus)
     case cannotCreateExporter
     case exportFailed
     case mixFailed(underlying: Error, recoveryDirectory: URL)
@@ -744,21 +1004,25 @@ enum MeetingRecordingError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .alreadyRecording:
-            "A meeting recording is already active."
+            "A recording is already active."
         case .notRecording:
-            "No meeting recording is active."
+            "No recording is active."
         case .microphonePermissionDenied:
-            "Microphone access is required to record your side of the meeting."
+            "Microphone access is required. Allow WhisperBar to use it in System Settings."
+        case let .microphoneUnavailable(name):
+            name.map { "The microphone “\($0)” is no longer available." } ?? "No microphone input is available."
         case .meetingWindowDisappeared:
             "The meeting window closed before recording could start."
         case .noDisplay:
-            "The display containing the meeting could not be found."
+            "No display was available for system audio capture."
         case .noAudioCaptured:
-            "The meeting ended before any audio was captured."
+            "The recording ended before any audio was captured."
         case .unsupportedAudioFormat:
             "The captured meeting audio format is not supported."
         case let .audioBufferCopyFailed(status):
             "Could not copy captured audio (status \(status))."
+        case let .microphoneSelectionFailed(status):
+            "Could not select the meeting microphone (status \(status))."
         case .cannotCreateExporter:
             "Could not create the meeting audio exporter."
         case .exportFailed:

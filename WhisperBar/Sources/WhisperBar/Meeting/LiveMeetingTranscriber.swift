@@ -196,7 +196,7 @@ private final class LiveAudioResampler: @unchecked Sendable {
                 return []
             }
 
-            let inputProvider = LiveAudioInputProvider(buffer: input)
+            let inputProvider = SingleBufferAudioInput(buffer: input)
             var conversionError: NSError?
             converter.convert(to: output, error: &conversionError) { _, status in
                 inputProvider.next(status: status)
@@ -219,7 +219,7 @@ private final class LiveAudioResampler: @unchecked Sendable {
     }
 }
 
-private final class LiveAudioInputProvider: @unchecked Sendable {
+final class SingleBufferAudioInput: @unchecked Sendable {
     private let lock = NSLock()
     private let buffer: AVAudioPCMBuffer
     private var suppliedInput = false
@@ -269,6 +269,7 @@ final class LiveMeetingTranscriber: ObservableObject {
     @Published private(set) var draftURL: URL?
     @Published private(set) var noteReference: TranscriptNoteReference?
     @Published private(set) var calendarContext: CalendarMeetingContext?
+    @Published private(set) var meetingName: String?
     @Published private(set) var excerptCount = 0
     @Published private(set) var statusText = "Live transcript idle"
     @Published private(set) var lastError: String?
@@ -357,6 +358,7 @@ final class LiveMeetingTranscriber: ObservableObject {
         self.session = session
         self.lastError = nil
         self.calendarContext = nil
+        self.meetingName = nil
         let noteReference = TranscriptNoteReference(
             documentID: session.historyID,
             baseName: session.baseName,
@@ -417,8 +419,28 @@ final class LiveMeetingTranscriber: ObservableObject {
         self.draftURL = nil
         self.noteReference = nil
         self.calendarContext = nil
+        self.meetingName = nil
         self.excerptCount = 0
         Task { await self.engine.unloadModel() }
+    }
+
+    func applyMeetingName(_ name: String) {
+        guard let noteReference = self.noteReference, name != self.meetingName else { return }
+        do {
+            try TranscriptNoteRepository(paths: self.paths).adoptTitle(
+                reference: noteReference,
+                title: name,
+                replacing: self.meetingName
+            )
+            self.meetingName = name
+            self.onDraftChanged?()
+            NotificationCenter.default.post(
+                name: .transcriptNoteDidChange,
+                object: noteReference.baseName
+            )
+        } catch {
+            self.lastError = "Could not use the meeting name: \(error.localizedDescription)"
+        }
     }
 
     func applyCalendarContext(_ context: CalendarMeetingContext) {

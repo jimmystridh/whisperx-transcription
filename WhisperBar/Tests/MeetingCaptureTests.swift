@@ -76,14 +76,282 @@ struct MeetingCaptureTests {
             bundleIdentifier: "us.zoom.xos",
             title: "Zoom Meeting"
         )
-        let slack = Self.window(
-            bundleIdentifier: "com.tinyspeck.slackmacgap",
-            title: "Huddle | Engineering"
-        )
 
         #expect(MeetingWindowMatcher.meetingSoftware(for: teams) == .microsoftTeams)
         #expect(MeetingWindowMatcher.meetingSoftware(for: zoom) == .zoom)
-        #expect(MeetingWindowMatcher.meetingSoftware(for: slack) == .slackHuddle)
+    }
+
+    @Test
+    func recognizesGoogleMeetTitlesWithBrowserTabIndicators() {
+        let playingAudio = Self.window(
+            bundleIdentifier: "com.google.Chrome",
+            title: "abc-defg-hij - Google Meet 🔊"
+        )
+        let recording = Self.window(
+            bundleIdentifier: "com.google.Chrome",
+            title: "Meet – wtx-rkxc-enz 🔴"
+        )
+        let edge = Self.window(
+            bundleIdentifier: "com.microsoft.edgemac",
+            title: "Google Meet – Weekly sync\u{200B}"
+        )
+        let meetRecordingInDrive = Self.window(
+            bundleIdentifier: "com.google.Chrome",
+            title: "mzs-kwpj-ntk (2026-11-04 09_32 GMT).mp4 - Google Drive 🔊"
+        )
+
+        #expect(MeetingWindowMatcher.meetingSoftware(for: playingAudio) == .googleMeet)
+        #expect(MeetingWindowMatcher.meetingSoftware(for: recording) == .googleMeet)
+        #expect(MeetingWindowMatcher.meetingSoftware(for: edge) == .googleMeet)
+        #expect(MeetingWindowMatcher.meetingSoftware(for: meetRecordingInDrive) == nil)
+    }
+
+    @Test
+    func ignoresSlackWindowTitlesWithoutCallAudio() {
+        let huddleChannel = Self.window(
+            bundleIdentifier: "com.tinyspeck.slackmacgap",
+            title: "huddle-planning (Channel) - Workspace - Slack"
+        )
+        let directMessage = Self.window(
+            bundleIdentifier: "com.tinyspeck.slackmacgap",
+            title: "Callum Smith (DM) - Workspace - 3 new items - Slack"
+        )
+
+        #expect(MeetingWindowMatcher.meetingSoftware(for: huddleChannel) == nil)
+        #expect(MeetingWindowMatcher.meetingSoftware(for: directMessage) == nil)
+        #expect(MeetingTargetResolver.resolve(
+            windows: [huddleChannel, directMessage],
+            audioProcesses: [],
+            activeTarget: nil
+        ) == nil)
+    }
+
+    @Test
+    func detectsSlackHuddleFromSlackCallAudio() {
+        let mainWindow = Self.window(
+            windowID: 7,
+            processID: 2583,
+            bundleIdentifier: "com.tinyspeck.slackmacgap",
+            applicationName: "Slack",
+            title: "Engineering (Channel) - Workspace - Slack"
+        )
+        let hiddenWindow = Self.window(
+            windowID: 8,
+            processID: 2583,
+            bundleIdentifier: "com.tinyspeck.slackmacgap",
+            applicationName: "Slack",
+            title: "",
+            isOnScreen: false
+        )
+        let huddleAudio = Self.audio(
+            processID: 2583,
+            bundleIdentifier: "com.tinyspeck.slackmacgap",
+            input: true,
+            output: true
+        )
+
+        let target = MeetingTargetResolver.resolve(
+            windows: [hiddenWindow, mainWindow],
+            audioProcesses: [huddleAudio],
+            activeTarget: nil
+        )
+
+        #expect(target?.software == .slackHuddle)
+        #expect(target?.windowID == 7)
+        #expect(target?.processID == 2583)
+        #expect(target?.windowTitle == "Engineering (Channel) - Workspace - Slack")
+    }
+
+    @Test
+    func ignoresSlackAudioThatIsNotACall() {
+        let mainWindow = Self.window(
+            processID: 2583,
+            bundleIdentifier: "com.tinyspeck.slackmacgap",
+            title: "Engineering (Channel) - Workspace - Slack"
+        )
+        let recordingClip = Self.audio(
+            processID: 2583,
+            bundleIdentifier: "com.tinyspeck.slackmacgap",
+            input: true,
+            output: false
+        )
+        let notificationSound = Self.audio(
+            processID: 2583,
+            bundleIdentifier: "com.tinyspeck.slackmacgap",
+            input: false,
+            output: true
+        )
+
+        #expect(MeetingTargetResolver.resolve(
+            windows: [mainWindow],
+            audioProcesses: [recordingClip],
+            activeTarget: nil
+        ) == nil)
+        #expect(MeetingTargetResolver.resolve(
+            windows: [mainWindow],
+            audioProcesses: [notificationSound],
+            activeTarget: nil
+        ) == nil)
+    }
+
+    @Test
+    func keepsSlackHuddleActiveWhileSlackPlaysCallAudio() {
+        let huddle = MeetingCaptureTarget(
+            software: .slackHuddle,
+            windowID: 7,
+            processID: 2583,
+            bundleIdentifier: "com.tinyspeck.slackmacgap",
+            applicationName: "Slack",
+            windowTitle: "Engineering (Channel) - Workspace - Slack"
+        )
+        let mutedHuddleAudio = Self.audio(
+            processID: 2583,
+            bundleIdentifier: "com.tinyspeck.slackmacgap",
+            input: false,
+            output: true
+        )
+
+        #expect(MeetingTargetResolver.resolve(
+            windows: [],
+            audioProcesses: [mutedHuddleAudio],
+            activeTarget: huddle
+        ) == huddle)
+        #expect(MeetingTargetResolver.resolve(
+            windows: [],
+            audioProcesses: [],
+            activeTarget: huddle
+        ) == nil)
+    }
+
+    @Test
+    func keepsGoogleMeetActiveAfterSwitchingTabsWhileBrowserUsesMicrophone() {
+        let meeting = Self.target()
+        let otherTab = Self.window(
+            processID: 42,
+            bundleIdentifier: "com.google.Chrome",
+            title: "Inbox - Gmail"
+        )
+        let microphone = Self.audio(
+            processID: 42,
+            bundleIdentifier: "com.google.Chrome",
+            input: true,
+            output: true
+        )
+
+        #expect(MeetingTargetResolver.resolve(
+            windows: [otherTab],
+            audioProcesses: [microphone],
+            activeTarget: meeting
+        ) == meeting)
+    }
+
+    @Test
+    func endsHiddenGoogleMeetWhenBrowserOnlyPlaysAudio() {
+        let otherTab = Self.window(
+            processID: 42,
+            bundleIdentifier: "com.google.Chrome",
+            title: "Music - YouTube"
+        )
+        let playback = Self.audio(
+            processID: 42,
+            bundleIdentifier: "com.google.Chrome",
+            input: false,
+            output: true
+        )
+
+        #expect(MeetingTargetResolver.resolve(
+            windows: [otherTab],
+            audioProcesses: [playback],
+            activeTarget: Self.target()
+        ) == nil)
+    }
+
+    @Test
+    func browserMicrophoneAloneDoesNotStartAMeeting() {
+        let otherTab = Self.window(
+            processID: 42,
+            bundleIdentifier: "com.google.Chrome",
+            title: "Inbox - Gmail"
+        )
+        let microphone = Self.audio(
+            processID: 42,
+            bundleIdentifier: "com.google.Chrome",
+            input: true,
+            output: true
+        )
+
+        #expect(MeetingTargetResolver.resolve(
+            windows: [otherTab],
+            audioProcesses: [microphone],
+            activeTarget: nil
+        ) == nil)
+    }
+
+    @Test
+    func attributesHelperAndAppShimAudioToTheMeetingBrowser() {
+        let meetApp = MeetingCaptureTarget(
+            software: .googleMeet,
+            windowID: 10,
+            processID: 77,
+            bundleIdentifier: "com.google.Chrome.app.kjgfgldnnfoeklkmfkjfagphfepbbdan",
+            applicationName: "Google Meet",
+            windowTitle: "Meet – 1-1"
+        )
+        let helper = Self.audio(
+            processID: 1461,
+            bundleIdentifier: "com.google.Chrome.helper",
+            input: true,
+            output: false
+        )
+        let otherApp = Self.audio(
+            processID: 915,
+            bundleIdentifier: "com.electron.wispr-flow",
+            input: true,
+            output: false
+        )
+
+        #expect(helper.belongs(to: meetApp))
+        #expect(!otherApp.belongs(to: meetApp))
+        #expect(MeetingTargetResolver.resolve(
+            windows: [],
+            audioProcesses: [otherApp],
+            activeTarget: meetApp
+        ) == nil)
+    }
+
+    @Test
+    func refreshesActiveMeetingFromItsVisibleWindow() {
+        let meeting = Self.target(windowID: 10)
+        let renamed = Self.window(
+            windowID: 20,
+            processID: 42,
+            bundleIdentifier: "com.google.Chrome",
+            title: "Meet – Weekly sync"
+        )
+
+        let target = MeetingTargetResolver.resolve(
+            windows: [renamed],
+            audioProcesses: [],
+            activeTarget: meeting
+        )
+
+        #expect(target?.windowID == 20)
+        #expect(target?.meetingIdentity == meeting.meetingIdentity)
+    }
+
+    @Test
+    func reportsAMeetingNameOnlyWhileRecording() {
+        let target = Self.target()
+
+        #expect(NativeTranscriptionStore.activeMeetingName(captureTarget: target, calendarTitle: "Lovisa") == "Lovisa")
+        #expect(NativeTranscriptionStore.activeMeetingName(captureTarget: target, calendarTitle: "") == "Google Meet")
+        #expect(NativeTranscriptionStore.activeMeetingName(captureTarget: nil, calendarTitle: "Lovisa") == nil)
+        #expect(NativeTranscriptionStore.activeMeetingName(captureTarget: nil, calendarTitle: nil) == nil)
+        #expect(NativeTranscriptionStore.activeMeetingName(
+            captureTarget: target,
+            meetingName: "Weekly sync",
+            calendarTitle: "Lovisa"
+        ) == "Weekly sync")
     }
 
     @Test
@@ -145,10 +413,12 @@ struct MeetingCaptureTests {
         await coordinator.scanNow()
         #expect(recorder.startCount == 1)
         #expect(coordinator.isRecording)
+        #expect(detector.lastActiveTarget == nil)
 
         detector.target = nil
         await coordinator.scanNow()
 
+        #expect(detector.lastActiveTarget == target)
         #expect(recorder.stopCount == 1)
         #expect(deliveredURLs == [recorder.outputURL])
         #expect(coordinator.state == .stopped)
@@ -225,6 +495,103 @@ struct MeetingCaptureTests {
         #expect(recorder.stopCount == 0)
         #expect(deliveredURLs.isEmpty)
         #expect(!coordinator.isRecording)
+    }
+
+    @MainActor
+    @Test
+    func manualMicrophoneRecordingDeliversAudioWithoutScreenCapturePermission() async {
+        let microphone = MicrophoneDevice(id: 7, uid: "manual-mic-uid", name: "USB Microphone")
+        let detector = FakeMeetingDetector(target: Self.target())
+        let recorder = FakeMeetingRecorder(captureSummary: MeetingAudioCaptureSummary(
+            capturedSystemAudio: false,
+            capturedMicrophone: true
+        ))
+        let permission = FakeScreenCapturePermission()
+        var deliveredURLs: [URL] = []
+        let coordinator = MeetingCaptureCoordinator(
+            detector: detector,
+            recorder: recorder,
+            startConfirmationCount: 1,
+            endConfirmationCount: 1,
+            screenCaptureAccessGranted: { permission.isGranted },
+            requestScreenCaptureAccess: { permission.requestAccess() }
+        ) { deliveredURLs.append($0) }
+
+        await coordinator.startManualRecording(microphone: microphone, includeSystemAudio: false)
+        #expect(coordinator.isRecording)
+        #expect(recorder.lastStartedTarget?.isManual == true)
+        #expect(recorder.lastStartedTarget?.includesSystemAudio == false)
+        #expect(recorder.lastStartedTarget?.manualOptions?.microphone == microphone)
+        #expect(permission.requestCount == 0)
+
+        await coordinator.scanNow()
+        detector.target = nil
+        await coordinator.scanNow()
+        #expect(coordinator.isRecording)
+        #expect(recorder.startCount == 1)
+        #expect(recorder.stopCount == 0)
+
+        await coordinator.stopRecording()
+        #expect(coordinator.state == .stopped)
+        #expect(deliveredURLs == [recorder.outputURL])
+        #expect(coordinator.warning == nil)
+    }
+
+    @MainActor
+    @Test
+    func manualRecordingSurvivesDisablingDetectionAndCanBeAborted() async {
+        let detector = FakeMeetingDetector(target: nil)
+        let recorder = FakeMeetingRecorder()
+        var deliveredURLs: [URL] = []
+        let coordinator = MeetingCaptureCoordinator(
+            detector: detector,
+            recorder: recorder,
+            screenCaptureAccessGranted: { true }
+        ) { deliveredURLs.append($0) }
+
+        coordinator.startMonitoring()
+        await coordinator.startManualRecording(microphone: nil, includeSystemAudio: false)
+        #expect(coordinator.isMonitoring)
+        #expect(coordinator.isRecording)
+
+        await coordinator.stopMonitoring()
+        #expect(!coordinator.isMonitoring)
+        #expect(coordinator.isRecording)
+
+        await coordinator.abortRecording()
+        #expect(coordinator.state == .stopped)
+        #expect(recorder.abortCount == 1)
+        #expect(recorder.stopCount == 0)
+        #expect(deliveredURLs.isEmpty)
+    }
+
+    @MainActor
+    @Test
+    func manualSystemAudioRecordingRequiresScreenCapturePermission() async {
+        let detector = FakeMeetingDetector(target: nil)
+        let recorder = FakeMeetingRecorder()
+        let permission = FakeScreenCapturePermission()
+        let coordinator = MeetingCaptureCoordinator(
+            detector: detector,
+            recorder: recorder,
+            screenCaptureAccessGranted: { permission.isGranted },
+            requestScreenCaptureAccess: { permission.requestAccess() }
+        ) { _ in }
+
+        await coordinator.startManualRecording(microphone: nil, includeSystemAudio: true)
+        #expect(permission.requestCount == 1)
+        #expect(recorder.startCount == 0)
+        #expect(!coordinator.isRecording)
+        let permissionError = coordinator.state
+        await coordinator.scanNow()
+        #expect(coordinator.state == permissionError)
+
+        permission.isGranted = true
+        await coordinator.startManualRecording(microphone: nil, includeSystemAudio: true)
+        #expect(coordinator.isRecording)
+        #expect(recorder.lastStartedTarget?.isManual == true)
+        #expect(recorder.lastStartedTarget?.includesSystemAudio == true)
+        await coordinator.abortRecording()
     }
 
     @MainActor
@@ -348,19 +715,36 @@ struct MeetingCaptureTests {
     }
 
     private static func window(
+        windowID: UInt32 = 1,
+        processID: Int32 = 42,
         bundleIdentifier: String,
         applicationName: String = "Test",
-        title: String
+        title: String,
+        isOnScreen: Bool = true
     ) -> MeetingWindowDescriptor {
         MeetingWindowDescriptor(
-            windowID: 1,
-            processID: 42,
+            windowID: windowID,
+            processID: processID,
             bundleIdentifier: bundleIdentifier,
             applicationName: applicationName,
             title: title,
-            isOnScreen: true,
-            isActive: true,
+            isOnScreen: isOnScreen,
+            isActive: isOnScreen,
             frame: CGRect(x: 0, y: 0, width: 1200, height: 800)
+        )
+    }
+
+    private static func audio(
+        processID: Int32,
+        bundleIdentifier: String,
+        input: Bool,
+        output: Bool
+    ) -> MeetingAudioProcess {
+        MeetingAudioProcess(
+            processID: processID,
+            bundleIdentifier: bundleIdentifier,
+            isCapturingInput: input,
+            isPlayingOutput: output
         )
     }
 
@@ -396,13 +780,15 @@ private final class FakeMeetingDetector: MeetingDetecting {
     var target: MeetingCaptureTarget?
     var error: Error?
     private(set) var detectCount = 0
+    private(set) var lastActiveTarget: MeetingCaptureTarget?
 
     init(target: MeetingCaptureTarget?) {
         self.target = target
     }
 
-    func detectMeeting() async throws -> MeetingCaptureTarget? {
+    func detectMeeting(activeTarget: MeetingCaptureTarget?) async throws -> MeetingCaptureTarget? {
         self.detectCount += 1
+        self.lastActiveTarget = activeTarget
         if let error = self.error {
             throw error
         }
@@ -437,6 +823,7 @@ private final class FakeMeetingRecorder: MeetingAudioRecording {
     private(set) var startCount = 0
     private(set) var stopCount = 0
     private(set) var abortCount = 0
+    private(set) var lastStartedTarget: MeetingCaptureTarget?
 
     var lastCaptureSummary: MeetingAudioCaptureSummary? {
         self.stopCount > 0 ? self.captureSummary : nil
@@ -451,8 +838,9 @@ private final class FakeMeetingRecorder: MeetingAudioRecording {
         self.captureSummary = captureSummary
     }
 
-    func start(target _: MeetingCaptureTarget) async throws {
+    func start(target: MeetingCaptureTarget) async throws {
         self.startCount += 1
+        self.lastStartedTarget = target
         self.isRecording = true
     }
 

@@ -18,6 +18,10 @@ final class TranscriptDetailStore: ObservableObject {
     @Published private(set) var isSavingNote = false
     @Published private(set) var lastSavedAt: Date?
     @Published private(set) var editStatus: String?
+    @Published private(set) var recordingClassification: RecordingClassification?
+    @Published private(set) var isClassifyingRecording = false
+    @Published private(set) var recordingClassificationError: String?
+    @Published private(set) var recordingWorkflowStatus: String?
 
     let transcript: Transcript
     let reference: TranscriptNoteReference
@@ -27,10 +31,13 @@ final class TranscriptDetailStore: ObservableObject {
     private let fileManager: FileManager
     private let noteRepository: TranscriptNoteRepository
     private let meetingNotesManager: MeetingNotesGenerationManager
+    private let recordingWorkflow: RecordingWorkflowCoordinator
     private var lastData: Data?
     private var lastNoteUpdatedAt: Date
     private var pollingTask: Task<Void, Never>?
     private var noteSaveTask: Task<Void, Never>?
+    private var titleEdited = false
+    private var notesEdited = false
 
     init(
         transcript: Transcript,
@@ -42,6 +49,8 @@ final class TranscriptDetailStore: ObservableObject {
         self.fileManager = fileManager
         self.noteRepository = TranscriptNoteRepository(paths: paths)
         self.meetingNotesManager = meetingNotesManager
+        self.recordingWorkflow = paths.projectRoot == AppPaths.live.projectRoot
+            ? .shared : RecordingWorkflowCoordinator(paths: paths, notesManager: meetingNotesManager)
 
         let artifacts = try? TranscriptArtifacts.resolve(
             startingAt: URL(fileURLWithPath: transcript.transcriptPath),
@@ -81,6 +90,7 @@ final class TranscriptDetailStore: ObservableObject {
             ?? TranscriptNoteDocument(reference: self.reference)
         self.title = note.title
         self.notes = note.notes
+        self.recordingClassification = note.recordingClassification
         self.generatedMeetingNotes = note.generatedNotes ?? ""
         self.generatedMeetingNotesLanguage = note.generatedNotesLanguage
         self.generatedMeetingNotesAt = note.generatedAt
@@ -186,27 +196,35 @@ final class TranscriptDetailStore: ObservableObject {
 
     func setTitle(_ title: String) {
         self.title = title
+        self.titleEdited = true
         self.scheduleNoteSave()
     }
 
     func setNotes(_ notes: String) {
         self.notes = notes
+        self.notesEdited = true
         self.scheduleNoteSave()
     }
 
     func saveNoteNow() {
         self.noteSaveTask?.cancel()
         self.noteSaveTask = nil
+        guard self.titleEdited || self.notesEdited else {
+            self.refreshNote()
+            return
+        }
         self.isSavingNote = true
         do {
             let saved = try self.noteRepository.save(
                 reference: self.reference,
-                title: self.title,
-                notes: self.notes
+                title: self.titleEdited ? self.title : nil,
+                notes: self.notesEdited ? self.notes : nil
             )
+            self.titleEdited = false
+            self.notesEdited = false
             self.noteSaveError = nil
             self.lastSavedAt = saved.updatedAt
-            self.lastNoteUpdatedAt = saved.updatedAt
+            self.applyNote(saved)
             self.isSavingNote = false
             NotificationCenter.default.post(
                 name: .transcriptNoteDidChange,
@@ -215,6 +233,61 @@ final class TranscriptDetailStore: ObservableObject {
         } catch {
             self.noteSaveError = error.localizedDescription
             self.isSavingNote = false
+        }
+    }
+
+    func setRecordingClassification(privacy: RecordingPrivacy, kind: RecordingKind) {
+        self.saveNoteNow()
+        self.recordingClassificationError = nil
+        self.recordingWorkflowStatus = nil
+        do {
+            let saved = try self.noteRepository.saveRecordingClassification(
+                reference: self.reference,
+                classification: RecordingClassification(
+                    title: self.recordingClassification?.title ?? "", privacy: privacy, kind: kind
+                ),
+                manual: true
+            )
+            self.applyNote(saved)
+            NotificationCenter.default.post(name: .transcriptNoteDidChange, object: self.reference.baseName)
+        } catch {
+            self.recordingClassificationError = error.localizedDescription
+        }
+    }
+
+    func classifyRecording() {
+        let workflow = self.recordingWorkflow
+        let reference = self.reference
+        self.runRecordingWorkflow {
+            _ = try await workflow.classify(reference: reference)
+            return "Luna classification saved."
+        }
+    }
+
+    func applyRecordingRules() {
+        let workflow = self.recordingWorkflow
+        let reference = self.reference
+        let language = self.defaultMeetingNotesLanguage
+        self.runRecordingWorkflow {
+            try await workflow.applyRules(reference: reference, language: language)
+        }
+    }
+
+    private func runRecordingWorkflow(_ operation: @escaping @MainActor () async throws -> String) {
+        guard self.canGenerateMeetingNotes, !self.isClassifyingRecording else { return }
+        self.saveNoteNow()
+        self.isClassifyingRecording = true
+        self.recordingClassificationError = nil
+        self.recordingWorkflowStatus = nil
+        Task { @MainActor [weak self] in
+            do {
+                let result = try await operation()
+                self?.recordingWorkflowStatus = result
+            } catch {
+                self?.recordingClassificationError = error.localizedDescription
+            }
+            self?.isClassifyingRecording = false
+            self?.refreshNote()
         }
     }
 
@@ -238,8 +311,7 @@ final class TranscriptDetailStore: ObservableObject {
             guard let self else { return }
             switch outcome {
             case let .success(saved):
-                self.applyGeneratedNotes(from: saved)
-                self.lastNoteUpdatedAt = saved.updatedAt
+                self.applyNote(saved)
                 self.isGeneratingMeetingNotes = false
                 self.meetingNotesGenerationError = nil
             case let .failure(message):
@@ -309,11 +381,18 @@ final class TranscriptDetailStore: ObservableObject {
         guard !self.isSavingNote,
               let note = self.noteRepository.loadIfExists(baseName: self.reference.baseName),
               note.updatedAt > self.lastNoteUpdatedAt
+                  || note.recordingClassification != self.recordingClassification
+                  || note.title != self.title
         else {
             return
         }
-        self.title = note.title
-        self.notes = note.notes
+        self.applyNote(note)
+    }
+
+    private func applyNote(_ note: TranscriptNoteDocument) {
+        if !self.titleEdited { self.title = note.title }
+        if !self.notesEdited { self.notes = note.notes }
+        self.recordingClassification = note.recordingClassification
         self.applyGeneratedNotes(from: note)
         self.calendarContext = note.calendarContext
         self.latestGoogleDocsExport = note.googleDocsExports?.last

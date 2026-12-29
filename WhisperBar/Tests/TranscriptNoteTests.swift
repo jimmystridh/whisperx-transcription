@@ -7,6 +7,34 @@ import Testing
 @MainActor
 struct TranscriptNoteTests {
     @Test
+    func adoptsTheMeetingNameOnlyWhileTheTitleIsTheDefault() throws {
+        let (root, paths) = try Self.temporaryPaths()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let reference = TranscriptNoteReference(
+            documentID: "meeting-name",
+            baseName: "Google Meet 2026-11-19 09.00.00",
+            originalFilename: "Google Meet 2026-11-19 09.00.00.m4a",
+            paths: paths
+        )
+        let repository = TranscriptNoteRepository(paths: paths)
+        try repository.prepare(reference: reference)
+
+        #expect(try repository.adoptTitle(reference: reference, title: "Meet – Weekly sync").title == "Meet – Weekly sync")
+        #expect(try repository.adoptTitle(
+            reference: reference,
+            title: "Weekly sync",
+            replacing: "Meet – Weekly sync"
+        ).title == "Weekly sync")
+        #expect(try repository.adoptTitle(reference: reference, title: "Something else").title == "Weekly sync")
+        try repository.save(reference: reference, title: "My own title", notes: "")
+        #expect(try repository.adoptTitle(
+            reference: reference,
+            title: "Weekly sync v2",
+            replacing: "Weekly sync"
+        ).title == "My own title")
+    }
+
+    @Test
     func savesEditableTitleAndNotesAsDurableMarkdown() throws {
         let (root, paths) = try Self.temporaryPaths()
         defer { try? FileManager.default.removeItem(at: root) }

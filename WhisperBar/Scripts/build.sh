@@ -10,4 +10,4 @@ echo "Building WhisperBar..."
 swift build -c release
 
 echo "Build complete!"
-echo "Binary at: .build/release/WhisperBar"
+echo "Binary at: $(swift build -c release --show-bin-path)/WhisperBar"

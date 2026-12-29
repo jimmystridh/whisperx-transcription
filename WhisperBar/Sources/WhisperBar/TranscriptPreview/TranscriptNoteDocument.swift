@@ -60,6 +60,12 @@ struct TranscriptNoteDocument: Codable, Equatable, Sendable {
     var generatedFromTranscriptFingerprint: String?
     var googleDocsExports: [GoogleDocsExportRecord]?
     var calendarContext: CalendarMeetingContext?
+    var recordingClassification: RecordingClassification?
+    var recordingClassificationWasEdited: Bool?
+    var recordingTitleWasEdited: Bool?
+    var recordingRuleRuns: [String: RecordingRuleRun]?
+    var archivedRecordingPath: String?
+    var discardedOriginal: Bool?
     let createdAt: Date
     var updatedAt: Date
 
@@ -120,20 +126,63 @@ struct TranscriptNoteRepository: Sendable {
     @discardableResult
     func save(
         reference: TranscriptNoteReference,
-        title: String,
-        notes: String,
+        title: String?,
+        notes: String?,
         now: Date = Date()
     ) throws -> TranscriptNoteDocument {
         var document = try self.load(reference: reference)
-        let normalizedTitle = title
-            .components(separatedBy: .newlines)
-            .joined(separator: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        document.title = normalizedTitle.isEmpty ? reference.baseName : normalizedTitle
-        document.notes = notes
+        if let title {
+            let normalizedTitle = title.components(separatedBy: .newlines)
+                .joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+            document.title = normalizedTitle.isEmpty ? reference.baseName : normalizedTitle
+            document.recordingTitleWasEdited = !normalizedTitle.isEmpty
+        }
+        if let notes { document.notes = notes }
         document.updatedAt = now
         try self.write(document, reference: reference)
         return document
+    }
+
+    func saveRecordingClassification(
+        reference: TranscriptNoteReference,
+        classification: RecordingClassification,
+        manual: Bool = false
+    ) throws -> TranscriptNoteDocument {
+        var document = try self.load(reference: reference)
+        let result = classification.normalized
+        let previousSuggestion = document.recordingClassification?.title
+        if !manual, document.recordingTitleWasEdited != true, !result.title.isEmpty,
+           document.title == reference.baseName || document.title == previousSuggestion {
+            document.title = result.title
+        }
+        if manual || document.recordingClassificationWasEdited != true {
+            document.recordingClassification = result
+        } else if let previous = document.recordingClassification {
+            document.recordingClassification = RecordingClassification(
+                title: result.title,
+                privacy: previous.privacy,
+                kind: previous.kind
+            )
+        }
+        if manual { document.recordingClassificationWasEdited = true }
+        document.updatedAt = .now
+        try self.write(document, reference: reference)
+        return document
+    }
+
+    func saveArchivedRecording(reference: TranscriptNoteReference, url: URL?) throws {
+        var document = try self.load(reference: reference)
+        document.archivedRecordingPath = url?.path
+        document.discardedOriginal = url == nil
+        try self.write(document, reference: reference)
+    }
+
+    func saveRuleRun(reference: TranscriptNoteReference, id: String, run: RecordingRuleRun) throws {
+        var document = try self.load(reference: reference)
+        var runs = document.recordingRuleRuns ?? [:]
+        runs[id] = run
+        document.recordingRuleRuns = runs
+        try self.write(document, reference: reference)
     }
 
     @discardableResult
@@ -143,10 +192,29 @@ struct TranscriptNoteRepository: Sendable {
         now: Date = Date()
     ) throws -> TranscriptNoteDocument {
         var document = try self.load(reference: reference)
-        if document.title == reference.baseName {
+        if document.recordingTitleWasEdited != true, document.title == reference.baseName {
             document.title = calendarContext.title
         }
         document.calendarContext = calendarContext
+        document.updatedAt = now
+        try self.write(document, reference: reference)
+        return document
+    }
+
+    @discardableResult
+    func adoptTitle(
+        reference: TranscriptNoteReference,
+        title: String,
+        replacing previousAutomaticTitle: String? = nil,
+        now: Date = Date()
+    ) throws -> TranscriptNoteDocument {
+        var document = try self.load(reference: reference)
+        let titleIsAutomatic = document.title == reference.baseName
+            || (previousAutomaticTitle.map { document.title == $0 } ?? false)
+        guard document.recordingTitleWasEdited != true, titleIsAutomatic, !title.isEmpty, document.title != title else {
+            return document
+        }
+        document.title = title
         document.updatedAt = now
         try self.write(document, reference: reference)
         return document
@@ -222,6 +290,9 @@ struct TranscriptNoteRepository: Sendable {
         let dataLink = "../formats/\(encodedBaseName).json"
         var output = "# \(document.title)\n\n"
         output += "> [Transcript](\(transcriptLink)) · [Structured transcript](\(dataLink))\n\n"
+        if let classification = document.recordingClassification {
+            output += "**Recording:** \(classification.privacy.displayName) · \(classification.kind.displayName)\n\n"
+        }
         if let context = document.calendarContext {
             output += "## Meeting\n\n"
             output += "- **When:** \(context.startDate.formatted(date: .abbreviated, time: .shortened))"

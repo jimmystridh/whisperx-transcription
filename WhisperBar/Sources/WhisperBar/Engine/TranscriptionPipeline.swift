@@ -77,6 +77,7 @@ struct PipelineSettings: Codable, Sendable {
     var enableDiarization = true
     var enableFastDraft = true
     var enableAutomaticMeetingNotes = true
+    var enableAutomaticRecordingClassification = false
     var outputFormats = Set(OutputFormat.allCases)
     var numberOfSpeakers: Int?
     var computeDevice = ComputeDevice.automatic
@@ -91,6 +92,7 @@ struct PipelineSettings: Codable, Sendable {
         case enableDiarization
         case enableFastDraft
         case enableAutomaticMeetingNotes
+        case enableAutomaticRecordingClassification
         case outputFormats
         case numberOfSpeakers
         case computeDevice
@@ -116,6 +118,9 @@ struct PipelineSettings: Codable, Sendable {
             Bool.self,
             forKey: .enableAutomaticMeetingNotes
         ) ?? true
+        self.enableAutomaticRecordingClassification = try container.decodeIfPresent(
+            Bool.self, forKey: .enableAutomaticRecordingClassification
+        ) ?? false
         self.outputFormats = try container.decodeIfPresent(
             Set<OutputFormat>.self,
             forKey: .outputFormats
@@ -165,6 +170,7 @@ final class TranscriptionPipeline: ObservableObject {
     var onFileFinished: ((_ url: URL, _ success: Bool) -> Void)?
     var onHistoryChanged: (() -> Void)?
     var onFinalTranscript: ((Transcript) -> Void)?
+    var onNewRecordingFinalized: ((Transcript, URL?) -> Void)?
 
     private let engine: any NativeTranscriptionEngine
     private let diarizationEngine: DiarizationEngine
@@ -592,9 +598,23 @@ final class TranscriptionPipeline: ObservableObject {
         self.lastResult = result
         self.error = nil
         self.onHistoryChanged?()
-        self.onFinalTranscript?(finalTranscript)
-        if !preservesSource {
-            try self.handlePostTranscription(sourceURL: url)
+        if preservesSource {
+            self.onFinalTranscript?(finalTranscript)
+        } else {
+            let archivedURL = try self.handlePostTranscription(sourceURL: url)
+            let reference = TranscriptNoteReference(
+                documentID: historyID, baseName: baseName,
+                originalFilename: finalTranscript.originalFilename, paths: self.paths
+            )
+            do {
+                try self.noteRepository.saveArchivedRecording(reference: reference, url: archivedURL)
+            } catch {
+                self.warning = "Transcript ready, but the original audio's location could not be saved: \(error.localizedDescription)"
+            }
+            self.onNewRecordingFinalized?(finalTranscript, archivedURL)
+            if !self.settings.enableAutomaticRecordingClassification {
+                self.onFinalTranscript?(finalTranscript)
+            }
         }
         self.updateProgress(stage: "complete", percent: 100, detail: "Final transcript ready", filename: filename)
 
@@ -856,13 +876,13 @@ final class TranscriptionPipeline: ObservableObject {
         return preferredOutput
     }
 
-    private func handlePostTranscription(sourceURL: URL) throws {
+    private func handlePostTranscription(sourceURL: URL) throws -> URL? {
         let marker = self.paths.incoming.appendingPathComponent(sourceURL.lastPathComponent + ".noarchive")
 
         if FileManager.default.fileExists(atPath: marker.path) {
             try FileManager.default.removeItem(at: sourceURL)
             try? FileManager.default.removeItem(at: marker)
-            return
+            return nil
         }
 
         try FileManager.default.createDirectory(at: self.paths.archive, withIntermediateDirectories: true)
@@ -871,6 +891,7 @@ final class TranscriptionPipeline: ObservableObject {
             preferredName: sourceURL.lastPathComponent
         )
         try FileManager.default.moveItem(at: sourceURL, to: destination)
+        return destination
     }
 
     @discardableResult
@@ -1016,15 +1037,14 @@ final class TranscriptionPipeline: ObservableObject {
     }
 
     private func archivedRecording(for transcript: Transcript) throws -> URL {
-        let directURL = self.paths.archive
-            .appendingPathComponent(transcript.originalFilename)
-            .standardizedFileURL
-        guard FileManager.default.fileExists(atPath: directURL.path) else {
-            throw TranscriptReprocessingError.sourceRecordingNotFound(
-                transcript.originalFilename
-            )
+        let baseName = URL(fileURLWithPath: transcript.transcriptPath).deletingPathExtension().lastPathComponent
+        let note = self.noteRepository.loadIfExists(baseName: baseName)
+        let archiveURL = note?.archivedRecordingPath.map { URL(fileURLWithPath: $0) }
+            ?? self.paths.archive.appendingPathComponent(transcript.originalFilename).standardizedFileURL
+        guard note?.discardedOriginal != true, FileManager.default.fileExists(atPath: archiveURL.path) else {
+            throw TranscriptReprocessingError.sourceRecordingNotFound(transcript.originalFilename)
         }
-        return directURL
+        return archiveURL
     }
 
     private func persistSettings() {

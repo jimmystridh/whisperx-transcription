@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import SwiftUI
 
 @MainActor
@@ -40,7 +41,9 @@ struct NativeMenuContent: View {
                 queue: self.store.queue,
                 isReady: self.store.isReady,
                 warning: self.store.warning,
-                audioLevels: self.store.meetingAudioLevels
+                audioLevels: self.store.meetingAudioLevels,
+                isManualRecording: self.store.meetingCapture.currentTarget?.isManual == true,
+                includesSystemAudio: self.store.meetingCapture.currentTarget?.includesSystemAudio ?? true
             )
 
             Divider()
@@ -218,6 +221,17 @@ struct NativeMenuContent: View {
                     get: { self.store.pipeline.settings.enableAutomaticMeetingNotes },
                     set: { self.store.pipeline.settings.enableAutomaticMeetingNotes = $0 }
                 ))
+                Menu("Recording Workflow") {
+                    Toggle("Automatic Luna Titles & Classification", isOn: Binding(
+                        get: { self.store.pipeline.settings.enableAutomaticRecordingClassification },
+                        set: { self.store.pipeline.settings.enableAutomaticRecordingClassification = $0 }
+                    ))
+                    Text("Sends new final transcripts to the configured Codex provider and applies matching rules.")
+                    Divider()
+                    Button("Edit Recording Rules…") {
+                        self.store.openRecordingRules()
+                    }
+                }
 
                 if self.store.pipeline.settings.enableFastDraft {
                     Menu("Fast Draft Model") {
@@ -386,6 +400,27 @@ struct NativeMenuContent: View {
 struct MeetingRecordingSection: View {
     @ObservedObject var store: NativeTranscriptionStore
     @ObservedObject var liveTranscriber: LiveMeetingTranscriber
+    @State private var microphoneDevices: [MicrophoneDevice] = []
+    @State private var selectedMicrophone: MicrophoneDevice?
+    @State private var includeSystemAudio = false
+
+    private var selectedMicrophoneIsAvailable: Bool {
+        guard let selectedMicrophone = self.selectedMicrophone else { return true }
+        return self.microphoneDevices.contains { $0.uid == selectedMicrophone.uid }
+    }
+
+    private var microphoneSelection: Binding<String?> {
+        Binding {
+            self.selectedMicrophone?.uid
+        } set: { uid in
+            self.selectedMicrophone = self.microphoneDevices.first { $0.uid == uid }
+        }
+    }
+
+    private var selectedMicrophoneLabel: String {
+        guard let selectedMicrophone = self.selectedMicrophone else { return "System Default" }
+        return self.selectedMicrophoneIsAvailable ? selectedMicrophone.name : "\(selectedMicrophone.name) (Unavailable)"
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -394,17 +429,19 @@ struct MeetingRecordingSection: View {
                 Label("Meeting detection off", systemImage: "video.slash")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                self.manualRecordingControls
 
             case .monitoring:
                 Label("Watching for meetings", systemImage: "video.badge.ellipsis")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                self.manualRecordingControls
 
             case let .starting(target):
                 HStack {
                     ProgressView()
                         .controlSize(.small)
-                    Text("Starting \(target.displayName) recording…")
+                    Text(target.isManual ? "Starting manual recording…" : "Starting \(target.displayName) recording…")
                         .font(.caption)
                 }
 
@@ -413,7 +450,7 @@ struct MeetingRecordingSection: View {
                     Image(systemName: "record.circle.fill")
                         .foregroundStyle(.red)
                         .symbolEffect(.pulse)
-                    Text("Recording \(target.displayName)")
+                    Text(target.isManual ? "Manual Recording" : "Recording \(target.displayName)")
                         .font(.headline)
                     Spacer()
                     TimelineView(.periodic(from: .now, by: 1)) { context in
@@ -423,15 +460,19 @@ struct MeetingRecordingSection: View {
                     }
                 }
 
-                Text(target.windowTitle)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                if !target.isManual {
+                    Text(target.windowTitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+
+                MeetingMicrophoneStatus(recorder: self.store.meetingRecorder, isManualRecording: target.isManual)
 
                 if self.liveTranscriber.draftURL != nil {
                     HStack(spacing: 5) {
-                        Image(systemName: "bolt.waveform.fill")
+                        Image(systemName: "waveform")
                             .foregroundStyle(.orange)
                         Text("Live transcript · \(self.liveTranscriber.excerptCount) excerpts")
                             .font(.caption.weight(.medium))
@@ -492,7 +533,7 @@ struct MeetingRecordingSection: View {
                 HStack {
                     ProgressView()
                         .controlSize(.small)
-                    Text("Finishing \(target.displayName) recording…")
+                    Text(target.isManual ? "Finishing manual recording…" : "Finishing \(target.displayName) recording…")
                         .font(.caption)
                 }
 
@@ -503,15 +544,91 @@ struct MeetingRecordingSection: View {
                     .lineLimit(3)
                 if message.contains("Screen & System Audio") {
                     Button("Open Screen Recording Settings") {
-                        Self.openScreenRecordingSettings()
+                        Self.openPrivacySettings("ScreenCapture")
+                    }
+                    .buttonStyle(.plain)
+                } else if message.contains("Microphone access") {
+                    Button("Open Microphone Settings") {
+                        Self.openPrivacySettings("Microphone")
                     }
                     .buttonStyle(.plain)
                 }
-                Button("Check Permission Now") {
-                    self.store.meetingCapture.retryDetection()
+                if self.store.isReady, self.store.automaticMeetingRecordingEnabled,
+                   message.contains("Screen & System Audio")
+                {
+                    Button("Check Permission Now") {
+                        self.store.meetingCapture.retryDetection()
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
+                self.manualRecordingControls
             }
+        }
+        .onAppear(perform: self.refreshMicrophoneDevices)
+        .onReceive(NotificationCenter.default.publisher(for: AVCaptureDevice.wasConnectedNotification)
+            .receive(on: DispatchQueue.main)) { _ in
+            self.refreshMicrophoneDevices()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AVCaptureDevice.wasDisconnectedNotification)
+            .receive(on: DispatchQueue.main)) { _ in
+            self.refreshMicrophoneDevices()
+        }
+    }
+
+    private var manualRecordingControls: some View {
+        HStack(spacing: 8) {
+            Button {
+                self.store.startManualRecording(
+                    microphone: self.selectedMicrophone,
+                    includeSystemAudio: self.includeSystemAudio
+                )
+            } label: {
+                Label("Start Recording", systemImage: "record.circle")
+            }
+            .buttonStyle(.bordered)
+            .fixedSize()
+            .disabled(!self.selectedMicrophoneIsAvailable)
+
+            Spacer(minLength: 0)
+
+            Menu {
+                Picker("Microphone", selection: self.microphoneSelection) {
+                    Text("System Default").tag(nil as String?)
+                    if let microphone = self.selectedMicrophone, !self.selectedMicrophoneIsAvailable {
+                        Text(self.selectedMicrophoneLabel).tag(Optional(microphone.uid)).disabled(true)
+                    }
+                    ForEach(self.microphoneDevices, id: \.uid) { microphone in
+                        Text(microphone.name).tag(Optional(microphone.uid))
+                    }
+                }
+                .pickerStyle(.inline)
+
+                Divider()
+
+                Toggle("Include System Audio", isOn: self.$includeSystemAudio)
+                    .help("Record audio playing from all apps")
+            } label: {
+                HStack(spacing: 4) {
+                    Label(self.selectedMicrophoneLabel, systemImage: "mic")
+                        .lineLimit(1)
+                    if self.includeSystemAudio {
+                        Image(systemName: "speaker.wave.2")
+                    }
+                }
+            }
+            .accessibilityLabel("Recording Options")
+            .accessibilityValue(self.includeSystemAudio
+                ? "\(self.selectedMicrophoneLabel), including audio from all apps"
+                : self.selectedMicrophoneLabel)
+            .help("Choose a microphone and whether to record audio playing from all apps")
+        }
+        .controlSize(.small)
+        .disabled(!self.store.isReady || self.store.isStopping)
+    }
+
+    private func refreshMicrophoneDevices() {
+        self.microphoneDevices = MicrophoneDevices.inputDevices().sorted {
+            $0.name.localizedStandardCompare($1.name) == .orderedAscending
         }
     }
 
@@ -520,9 +637,9 @@ struct MeetingRecordingSection: View {
         return String(format: "%02d:%02d", elapsed / 60, elapsed % 60)
     }
 
-    private static func openScreenRecordingSettings() {
+    private static func openPrivacySettings(_ permission: String) {
         guard let url = URL(
-            string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+            string: "x-apple.systempreferences:com.apple.preference.security?Privacy_\(permission)"
         ) else {
             return
         }
@@ -587,6 +704,8 @@ struct NativeStatusSection: View {
     var isReady: Bool = true
     let warning: String?
     var audioLevels = MeetingAudioLevels.silent
+    var isManualRecording = false
+    var includesSystemAudio = true
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -633,18 +752,23 @@ struct NativeStatusSection: View {
                 .foregroundStyle(.secondary)
 
         case let .recordingMeeting(name):
-            HStack {
-                Image(systemName: "record.circle.fill")
-                    .foregroundStyle(.red)
-                    .symbolEffect(.pulse)
-                Text("Recording \(name)")
-                    .font(.headline)
+            if !self.isManualRecording {
+                HStack {
+                    Image(systemName: "record.circle.fill")
+                        .foregroundStyle(.red)
+                        .symbolEffect(.pulse)
+                    Text("Recording \(name)")
+                        .font(.headline)
+                }
+                Text("Capturing meeting audio and microphone")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
-            Text("Capturing meeting audio and microphone")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            MeetingAudioLevelMeters(levels: self.audioLevels)
-                .padding(.top, 4)
+            MeetingAudioLevelMeters(
+                levels: self.audioLevels,
+                systemAudioLabel: self.systemAudioLabel
+            )
+            .padding(.top, 4)
 
         case let .transcribing(filename, stage):
             HStack {
@@ -694,6 +818,11 @@ struct NativeStatusSection: View {
         }
     }
 
+    private var systemAudioLabel: String? {
+        guard self.includesSystemAudio else { return nil }
+        return self.isManualRecording ? "System audio" : "Meeting audio"
+    }
+
     private func stageDescription(_ stage: String) -> String {
         switch stage {
         case "draft": "Creating a fast draft..."
@@ -712,14 +841,17 @@ struct NativeStatusSection: View {
 
 private struct MeetingAudioLevelMeters: View {
     let levels: MeetingAudioLevels
+    let systemAudioLabel: String?
 
     var body: some View {
         VStack(spacing: 5) {
-            AudioLevelMeter(
-                label: "Meeting audio",
-                amplitude: self.levels.systemAmplitude,
-                color: .green
-            )
+            if let systemAudioLabel = self.systemAudioLabel {
+                AudioLevelMeter(
+                    label: systemAudioLabel,
+                    amplitude: self.levels.systemAmplitude,
+                    color: .green
+                )
+            }
             AudioLevelMeter(
                 label: "Microphone",
                 amplitude: self.levels.microphoneAmplitude,
@@ -878,6 +1010,30 @@ struct NativeQueueSection: View {
                         .padding(.leading, 20)
                 }
             }
+        }
+    }
+}
+
+@MainActor
+struct MeetingMicrophoneStatus: View {
+    @ObservedObject var recorder: MeetingAudioRecorder
+    var isManualRecording = false
+
+    var body: some View {
+        if self.isManualRecording {
+            Label("Microphone: \(self.recorder.recordingMicrophone?.name ?? "System Default")", systemImage: "mic.fill")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        } else if self.recorder.microphoneState.isMuted {
+            Label("Muted in Google Meet · your microphone isn't recorded", systemImage: "mic.slash.fill")
+                .font(.caption)
+                .foregroundStyle(.orange)
+        } else if let microphone = self.recorder.recordingMicrophone {
+            Label("Microphone: \(microphone.name) (from Google Meet)", systemImage: "mic.fill")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
         }
     }
 }

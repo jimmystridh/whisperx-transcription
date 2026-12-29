@@ -90,7 +90,7 @@ final class LiveMeetingCaptureIntegrationTests: XCTestCase {
         try paths.createRuntimeDirectories()
 
         let detector = MeetingDetector()
-        let detectedTarget = try await detector.detectMeeting()
+        let detectedTarget = try await detector.detectMeeting(activeTarget: nil)
         let target = try XCTUnwrap(
             detectedTarget,
             "No supported active meeting window was detected."

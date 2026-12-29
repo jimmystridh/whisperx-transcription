@@ -58,7 +58,7 @@ struct IconView: View {
     private func iconForStage(_ stage: String) -> some View {
         switch stage {
         case "draft", "draft_ready":
-            Image(systemName: "bolt.waveform")
+            Image(systemName: "waveform")
                 .symbolEffect(.variableColor.iterative)
 
         case "loading":

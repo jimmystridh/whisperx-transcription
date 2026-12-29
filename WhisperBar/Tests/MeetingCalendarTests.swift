@@ -37,6 +37,72 @@ struct MeetingCalendarTests {
     }
 
     @Test
+    func ignoresPersonalEventsWithoutMeetingDetails() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let familyBlock = Self.candidate(
+            id: "family",
+            title: "Lovisa",
+            start: now.addingTimeInterval(-300),
+            end: now.addingTimeInterval(14_100),
+            details: "Lovisa"
+        )
+
+        #expect(CalendarMeetingMatcher.bestMatch(
+            candidates: [familyBlock],
+            target: Self.target(windowTitle: "Meet – oqu-rmnf-dea"),
+            at: now
+        ) == nil)
+    }
+
+    @Test
+    func ignoresEventsForADifferentGoogleMeet() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let otherMeeting = Self.candidate(
+            id: "other",
+            title: "Sprint review",
+            start: now.addingTimeInterval(-120),
+            end: now.addingTimeInterval(3_000),
+            details: "Join https://meet.google.com/xyz-wxyz-xyz",
+            meetingURL: URL(string: "https://meet.google.com/xyz-wxyz-xyz")
+        )
+
+        #expect(CalendarMeetingMatcher.bestMatch(
+            candidates: [otherMeeting],
+            target: Self.target(windowTitle: "Meet – oqu-rmnf-dea"),
+            at: now,
+            identity: MeetingIdentity(meetingCode: "oqu-rmnf-dea", meetingName: nil)
+        ) == nil)
+    }
+
+    @Test
+    func meetingNameFromGoogleMeetPicksTheMatchingEvent() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let overlapping = Self.candidate(
+            id: "overlapping",
+            title: "Customer planning",
+            start: now.addingTimeInterval(-60),
+            end: now.addingTimeInterval(3_000),
+            details: "Customer planning",
+            participants: [Self.participant("Taylor")]
+        )
+        let named = Self.candidate(
+            id: "named",
+            title: "Architecture review",
+            start: now.addingTimeInterval(-900),
+            end: now.addingTimeInterval(2_700),
+            details: "Architecture review"
+        )
+
+        let matched = CalendarMeetingMatcher.bestMatch(
+            candidates: [overlapping, named],
+            target: Self.target(windowTitle: "Meet – Architecture review 🔊"),
+            at: now
+        )
+
+        #expect(matched?.eventIdentifier == "named")
+    }
+
+    @Test
     func timingInfersMeetingWhenCalendarEventHasNoJoinURL() {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let active = Self.candidate(

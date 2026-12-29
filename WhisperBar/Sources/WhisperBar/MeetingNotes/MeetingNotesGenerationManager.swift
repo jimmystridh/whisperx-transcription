@@ -53,7 +53,7 @@ final class MeetingNotesGenerationManager {
                 )
                 outcome = .success(document)
             } catch is CancellationError {
-                return
+                outcome = .failure("Meeting note generation was cancelled.")
             } catch {
                 outcome = .failure(error.localizedDescription)
             }

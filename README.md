@@ -71,7 +71,7 @@ Do not run the Python watcher and the native app at the same time. Both consume 
 
 ### Native macOS app
 
-The native app requires macOS 14 or later and Swift 6/Xcode 16 or later. Its Argmax dependency is locked to version 1.0.0 and Codex SDK for Swift to version 0.1.0 in `WhisperBar/Package.resolved`.
+The native app requires macOS 14 or later and Swift 6/Xcode 16 or later. Its Argmax dependency is locked to version 1.1.1 and Codex SDK for Swift to version 0.1.0 in `WhisperBar/Package.resolved`.
 
 ```bash
 cd WhisperBar
@@ -93,13 +93,57 @@ The first transcription downloads the selected WhisperKit model and SpeakerKit's
 - includes a speaker-review window for identifying diarized speakers;
 - stores model, language, diarization, compute, and output preferences between launches.
 
-Automatic meeting recording is enabled by default. WhisperBar watches visible and minimized meeting windows for Google Meet, Microsoft Teams, Zoom, Webex, and Slack Huddles. After confirming a meeting is present, it records the meeting application's audio together with the microphone. While the call is still active, the Base model processes the mixed system and microphone audio in overlapping chunks and continually rewrites stable, searchable TXT and JSON draft files. The menu shows the live excerpt count and an **Open** action as soon as the first chunk is ready. Closing the meeting window, leaving the call, or choosing **Stop and Transcribe** mixes both sources into an M4A and immediately hands that recording to the final transcription pipeline.
+Automatic meeting recording is enabled by default. WhisperBar watches visible and minimized meeting windows for Google Meet, Microsoft Teams, Zoom, and Webex, and detects Slack Huddles when Slack is both capturing the microphone and playing call audio. Once a call is recording, switching its browser tab or window away keeps the recording going for as long as the meeting app is still using the microphone. After confirming a meeting is present, it records the meeting application's audio together with the microphone. While the call is still active, the Base model processes the mixed system and microphone audio in overlapping chunks and continually rewrites stable, searchable TXT and JSON draft files. The menu shows the live excerpt count and an **Open** action as soon as the first chunk is ready. Closing the meeting window, leaving the call, or choosing **Stop and Transcribe** mixes both sources into an M4A and immediately hands that recording to the final transcription pipeline.
+
+Choose **Start Recording** from the menu bar to record on demand, even with automatic meeting detection off. The microphone menu lets you keep **System Default** or choose a specific input. Enable **Include System Audio** to also capture audio playing in other apps. Choose **Stop and Transcribe** to save and transcribe the recording, or **Abort** to discard it.
+
+With the optional **WhisperBar for Google Meet** Chrome extension, a Google Meet recording follows what you do in Meet: WhisperBar records the microphone Meet is using, records silence on your side while you are muted in Meet (other participants are still recorded), and stops as soon as you leave the call even if the tab stays open. Load it once from `chrome://extensions` → **Developer mode** → **Load unpacked** → `WhisperBar/ChromeExtension`. The extension only talks to WhisperBar on `127.0.0.1:47842`, sending the meeting code, tab title, whether you are in the call or muted, and the microphone's name; WhisperBar accepts reports only from the extension's fixed ID. Its toolbar badge shows **ON** or **MUTE** during a call and **OFF** when WhisperBar isn't running.
 
 Every transcript also has an editable meeting note, and the **Transcript Library** (⌘L) is where you read and edit it. Pressing a recording in the menu opens the library with that meeting note selected instead of a separate window. Each note shows the matched calendar details, the generated meeting notes, a free-form Markdown editor, and the searchable transcript, supports a manually chosen title, allows correcting individual transcript lines, and autosaves (⌘S saves immediately) without modifying generated transcript data. Choose **Take Meeting Notes** as soon as recording starts—before the first live transcript excerpt exists—to write in a dedicated live note window until the first excerpt lands in the library. Notes are written to `transcripts/notes/<transcript>.md` with a small `.note.json` metadata sidecar. The title and notes remain attached while the live draft updates and when the final model replaces it, and menu search includes filenames, custom titles, and note text. TXT and JSON remain enabled because the note view uses them as its stable human-readable and structured transcript companions.
 
 After a final transcript is ready, WhisperBar automatically uses [Codex SDK for Swift](https://github.com/jimmystridh/codex-sdk-swift) to create structured meeting notes. Swedish transcripts produce Swedish notes by default and English transcripts produce English notes; **Generate Notes** in the Transcript Library or the live note window can regenerate them in Swedish or English on demand. The generated summary, discussion points, decisions, action-item table, open questions, and risks are stored separately from **My Notes**, so regeneration never overwrites handwritten material. Disable **Settings → Automatic Meeting Notes** to make generation entirely manual.
 
 Meeting-note generation requires an installed, authenticated `codex` CLI. WhisperBar checks `WHISPERBAR_CODEX_PATH`, the app's `PATH`, `~/.local/bin/codex`, and common Homebrew locations. Each generation uses an ephemeral, read-only, no-approval Codex thread and closes the connection afterward. Transcription and diarization remain on-device, but generating meeting notes sends the transcript, handwritten notes, and relevant calendar context to the model provider configured in Codex.
+
+#### Recording titles, labels, and rules
+
+Use **Classify with Luna** on a final transcript to suggest a title and classify the recording as **Private** or **Work**, with a type of **Diary**, **Meeting**, or **Other**. Luna can return **Needs Review** for ambiguous recordings. Calendar and manually edited titles are kept, with an option to use Luna's suggestion in the label menu. You can correct the privacy and type in the Transcript Library, then choose **Apply Recording Rules…**.
+
+**Settings → Recording Workflow → Automatic Luna Titles & Classification** runs this workflow for new recordings after the final transcript is saved. It sends the final text and any matched calendar title to `gpt-6-luna` through your configured Codex provider. It starts off. When enabled, automatic meeting notes are generated for recordings classified as meetings. Existing transcripts can be classified individually. Reprocessing does not re-run rules.
+
+Choose **Settings → Recording Workflow → Edit Recording Rules…** to open `~/Library/Application Support/WhisperBar/RecordingRules.json`. It starts as an empty list. Add the rules you want, for example:
+
+```json
+[
+  {
+    "id": "private-diary",
+    "name": "Private diary transcripts",
+    "privacy": "private",
+    "kind": "diary",
+    "action": { "type": "copyTranscript", "directory": "~/Documents/Diary" }
+  },
+  {
+    "id": "work-meeting-notes",
+    "name": "Work meeting notes",
+    "privacy": "work",
+    "kind": "meeting",
+    "action": { "type": "exportNotes", "directory": "~/Documents/Work/Meeting Notes" }
+  },
+  {
+    "id": "diary-script",
+    "name": "Process diary entries",
+    "privacy": "private",
+    "kind": "diary",
+    "action": { "type": "runScript", "executable": "~/bin/process-diary", "arguments": [] }
+  }
+]
+```
+
+Each rule requires `privacy` (`private` or `work`). Leave out `kind` to match all recording types within that privacy label. Rules run in file order. **Needs Review** never matches. Each rule ID is attempted at most once per recording; check any script side effects before retrying with a new ID.
+
+- `copyTranscript` copies the final TXT and `copyAudio` copies the original archived recording. Both take `directory`. Copies leave the original files available in WhisperBar.
+- `exportNotes` writes standalone Markdown to `directory`, generating meeting notes first when needed. This uses the configured Codex provider.
+- `runScript` launches your executable directly. The first argument is a temporary JSON manifest with `ruleID`, `documentID`, `title`, `privacy`, `kind`, `transcriptPath`, `structuredTranscriptPath`, and, when available, `recordingPath` and `notesPath`. Configured `arguments` follow literally. Use `"requiresGeneratedNotes": true` in the action to guarantee that notes are available. The manifest and exported notes are available for the duration of the script, with a five-minute limit. Only point rules at scripts you intend to run on matching recordings.
 
 Generated notes can be exported from the Transcript Library or the live note window with **Google Docs…**. WhisperBar creates a formatted pageless document in a selected Google account and lets you keep it private, share it with every eligible calendar participant, or choose individual participants. Declined invitees, non-participants, attendees without email addresses, and the current user are never selected automatically. Selected recipients are added as editors and receive Google Drive's sharing notification.
 

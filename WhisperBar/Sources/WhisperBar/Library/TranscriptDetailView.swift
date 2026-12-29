@@ -20,6 +20,8 @@ struct TranscriptDetailView: View {
     @State private var copyConfirmation: String?
     @State private var errorMessage: String?
     @State private var isGoogleDocsExportPresented = false
+    @State private var isLunaConfirmationPresented = false
+    @State private var isRuleConfirmationPresented = false
     @AppStorage(TranscriptMarkdownOptions.includeTimestampsKey)
     private var markdownIncludesTimestamps = false
     @AppStorage(TranscriptMarkdownOptions.includeSpeakersKey)
@@ -125,6 +127,10 @@ struct TranscriptDetailView: View {
             .font(.caption)
             .foregroundStyle(.secondary)
 
+            if self.store.transcript.success, !self.store.isDraft {
+                self.recordingClassificationControls
+            }
+
             self.actionBar
 
             if self.store.isDraft {
@@ -164,9 +170,101 @@ struct TranscriptDetailView: View {
                     .font(.caption)
                     .foregroundStyle(.orange)
             }
+
+            if let classificationError = self.store.recordingClassificationError {
+                Label(classificationError, systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            } else if let workflowStatus = self.store.recordingWorkflowStatus {
+                Label(workflowStatus, systemImage: "info.circle")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 14)
+    }
+
+    private var recordingClassificationControls: some View {
+        let classification = self.store.recordingClassification
+        return HStack(spacing: 8) {
+            Menu {
+                Picker("Privacy", selection: Binding(
+                    get: { self.store.recordingClassification?.privacy ?? .uncertain },
+                    set: { privacy in
+                        self.store.setRecordingClassification(
+                            privacy: privacy,
+                            kind: self.store.recordingClassification?.kind ?? .other
+                        )
+                    }
+                )) {
+                    ForEach(RecordingPrivacy.allCases) { privacy in
+                        Text(privacy.displayName).tag(privacy)
+                    }
+                }
+                Picker("Type", selection: Binding(
+                    get: { self.store.recordingClassification?.kind ?? .other },
+                    set: { kind in
+                        self.store.setRecordingClassification(
+                            privacy: self.store.recordingClassification?.privacy ?? .uncertain,
+                            kind: kind
+                        )
+                    }
+                )) {
+                    ForEach(RecordingKind.allCases) { kind in
+                        Text(kind.displayName).tag(kind)
+                    }
+                }
+                if let title = classification?.title, !title.isEmpty, title != self.store.title {
+                    Divider()
+                    Button("Use Suggested Title: \(title)") {
+                        self.store.setTitle(title)
+                        self.store.saveNoteNow()
+                    }
+                }
+            } label: {
+                Label(
+                    classification.map { "\($0.privacy.displayName) · \($0.kind.displayName)" }
+                        ?? "Unclassified",
+                    systemImage: "tag"
+                )
+            }
+            .help("Set the recording’s privacy and type")
+
+            Button {
+                self.isLunaConfirmationPresented = true
+            } label: {
+                Label("Classify with Luna", systemImage: "sparkles")
+            }
+            .disabled(self.store.isClassifyingRecording || !self.store.canGenerateMeetingNotes)
+            .alert("Classify with Luna?", isPresented: self.$isLunaConfirmationPresented) {
+                Button("Classify") { self.store.classifyRecording() }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("WhisperBar sends the final transcript and any matched calendar title to your configured Codex provider to suggest a title and classification.")
+            }
+
+            Button {
+                self.isRuleConfirmationPresented = true
+            } label: {
+                Label("Apply Recording Rules…", systemImage: "arrow.triangle.branch")
+            }
+            .disabled(self.store.isClassifyingRecording || classification == nil || classification?.privacy == .uncertain)
+            .help("Apply rules after choosing Private or Work")
+            .alert("Apply Recording Rules?", isPresented: self.$isRuleConfirmationPresented) {
+                Button("Apply Rules") { self.store.applyRecordingRules() }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Matching rules may copy files or run scripts. Rules that need generated notes may send the transcript to your configured Codex provider.")
+            }
+
+            if self.store.isClassifyingRecording {
+                ProgressView().controlSize(.small)
+            }
+        }
+        .disabled(self.store.isClassifyingRecording)
+        .buttonStyle(.bordered)
+        .controlSize(.small)
     }
 
     private func calendarCard(_ context: CalendarMeetingContext) -> some View {
