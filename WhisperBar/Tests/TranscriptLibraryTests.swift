@@ -9,6 +9,62 @@ struct TranscriptLibraryTests {
     // MARK: Filtering and search
 
     @Test
+    func archiveRestoresEvictedDocumentsAndSearchesContentAndLabels() async throws {
+        let (root, paths) = try Self.temporaryPaths()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let old = try Self.writeTranscriptFixture(paths: paths, baseName: "older")
+        let recent = try Self.writeTranscriptFixture(paths: paths, baseName: "latest")
+        let repository = TranscriptNoteRepository(paths: paths)
+        let reference = TranscriptNoteReference(documentID: old.id, baseName: "older", originalFilename: "older.m4a", paths: paths)
+        _ = try repository.enrich(reference: reference, calendarContext: Self.calendarContext())
+        _ = try repository.saveRecordingClassification(reference: reference, classification: .init(title: "Test", privacy: .work, kind: .meeting))
+        _ = try repository.saveGenerated(reference: reference, markdown: "Publish Wednesday", language: .english, sourceFingerprint: "123")
+        for id in 0..<53 {
+            try "Old text \(id)".write(to: paths.transcripts.appendingPathComponent("legacy-\(id).txt"), atomically: true, encoding: .utf8)
+        }
+        let archive = TranscriptArchive(paths: paths)
+        let result = try #require(await archive.load(recent: [recent]))
+        #expect(result.count == 55)
+        #expect(result.filter { $0.id == recent.id }.count == 1)
+        #expect(TranscriptHistoryIndex.transcript(matchingBaseName: "older", paths: paths)?.id == old.id)
+        for query in ["Original opening", "grace hopper", "wednesday", "speaker_01"] {
+            #expect(TranscriptLibraryOrganizer.apply(result, query: query, filter: .withNotes,
+                                                      privacy: .work, kind: .meeting, language: "en").map(\.id) == [old.id])
+        }
+        #expect(TranscriptLibraryOrganizer.apply(result, query: "old text 52", filter: .all).count == 1)
+        #expect(TranscriptLibraryOrganizer.apply(result, query: "", filter: .all, since: .distantFuture).isEmpty)
+        #expect(await archive.load(recent: [recent]) == nil)
+        let edited = TranscriptDetailStore(transcript: old, paths: paths)
+        try edited.updateSegment(id: 1, text: "Reindexed line")
+        let refreshed = try #require(await archive.load(recent: [recent], force: true))
+        #expect(TranscriptLibraryOrganizer.apply(refreshed, query: "reindexed", filter: .all).map(\.id) == [old.id])
+    }
+
+    @Test
+    func citationsResolveOnlyToCurrentTranscriptLines() throws {
+        let (root, paths) = try Self.temporaryPaths()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let item = try Self.writeTranscriptFixture(paths: paths, baseName: "source")
+        let ref = TranscriptNoteReference(documentID: item.id, baseName: "source", originalFilename: item.originalFilename, paths: paths)
+        let generated = GeneratedMeetingNotes(summary: "Launch", discussionPoints: [],
+            decisions: [.init(decision: "Ship", rationale: "", timestamp: "0:02")],
+            actionItems: [.init(action: "Publish", owner: "", deadline: "", timestamp: "9:59")],
+            openQuestions: [], risksAndBlockers: [])
+        let markdown = generated.markdown(language: .english, timestamps: ["0:00", "0:02"])
+        #expect(!markdown.contains("9:59"))
+        #expect(NoteCitation.linkify(markdown).contains("[0:02](whisperbar-source://time/0:02)"))
+        _ = try TranscriptNoteRepository(paths: paths).saveGenerated(reference: ref, markdown: markdown, language: .english,
+            sourceFingerprint: try #require(TranscriptFingerprint.make(from: ref.jsonURL)))
+        let store = TranscriptDetailStore(transcript: item, paths: paths)
+        #expect(store.citationsCurrent)
+        let url = try #require(URL(string: "whisperbar-source://time/0:02"))
+        #expect(NoteCitation.segment(for: url, in: store.segments)?.id == 1)
+        #expect(NoteCitation.segment(for: url.appendingPathComponent("bad"), in: store.segments) == nil)
+        try store.updateSegment(id: 1, text: "Updated line")
+        #expect(!store.citationsCurrent)
+    }
+
+    @Test
     func filtersByQueryAcrossTitleFilenameAndNotes() {
         let transcripts = [
             Self.makeTranscript(id: "1", filename: "standup-monday.m4a", customTitle: "Sprint planning"),

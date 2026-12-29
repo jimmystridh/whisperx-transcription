@@ -47,11 +47,20 @@ enum TranscriptLibraryOrganizer {
     static func apply(
         _ transcripts: [Transcript],
         query: String,
-        filter: TranscriptLibraryFilter
+        filter: TranscriptLibraryFilter,
+        privacy: RecordingPrivacy? = nil,
+        kind: RecordingKind? = nil,
+        language: String? = nil,
+        since: Date? = nil
     ) -> [Transcript] {
         let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
         return transcripts.filter { transcript in
-            filter.matches(transcript) && (query.isEmpty || self.matches(transcript, query: query))
+            filter.matches(transcript)
+                && (privacy == nil || (transcript.recordingClassification?.privacy ?? .uncertain) == privacy)
+                && (kind == nil || transcript.recordingClassification?.kind == kind)
+                && (language == nil || transcript.language == language)
+                && (since.map { (transcript.completedDate ?? .distantPast) >= $0 } ?? true)
+                && (query.isEmpty || self.matches(transcript, query: query))
         }
     }
 
@@ -60,6 +69,9 @@ enum TranscriptLibraryOrganizer {
             || transcript.sourceDisplayName.localizedCaseInsensitiveContains(query)
             || transcript.originalFilename.localizedCaseInsensitiveContains(query)
             || transcript.manualNotes.localizedCaseInsensitiveContains(query)
+            || transcript.generatedMeetingNotes.localizedCaseInsensitiveContains(query)
+            || transcript.participantNames.localizedCaseInsensitiveContains(query)
+            || transcript.searchText.localizedCaseInsensitiveContains(query)
     }
 
     static func sections(

@@ -20,6 +20,10 @@ struct TranscriptLibraryView: View {
 
     @State private var searchQuery = ""
     @State private var filter: TranscriptLibraryFilter = .all
+    @State private var privacy: RecordingPrivacy?
+    @State private var kind: RecordingKind?
+    @State private var language: String?
+    @State private var days = 0
     @State private var transcriptToReprocess: Transcript?
     @FocusState private var isSearchFocused: Bool
 
@@ -27,12 +31,9 @@ struct TranscriptLibraryView: View {
         TranscriptLibraryOrganizer.apply(
             self.historyStore.transcripts,
             query: self.searchQuery,
-            filter: self.filter
+            filter: self.filter, privacy: privacy, kind: kind, language: language,
+            since: days == 0 ? nil : Calendar.current.date(byAdding: .day, value: -days, to: .now)
         )
-    }
-
-    private var sections: [TranscriptLibrarySection] {
-        TranscriptLibraryOrganizer.sections(from: self.filteredTranscripts)
     }
 
     private var selectedTranscript: Transcript? {
@@ -72,7 +73,10 @@ struct TranscriptLibraryView: View {
         }
         .onChange(of: self.selection.focusRequests) {
             self.searchQuery = ""
-            self.filter = .all
+            resetFilters()
+        }
+        .onChange(of: historyStore.transcripts.first?.id) {
+            if selection.selectedID == nil { selection.selectedID = filteredTranscripts.first?.id }
         }
         .sheet(item: self.$transcriptToReprocess) { transcript in
             TranscriptReprocessingView(
@@ -90,9 +94,42 @@ struct TranscriptLibraryView: View {
     }
 
     private var sidebar: some View {
-        VStack(spacing: 0) {
+        let filtered = filteredTranscripts
+        return VStack(spacing: 0) {
             VStack(spacing: 10) {
-                self.searchField
+                HStack {
+                    self.searchField
+                    Menu {
+                        Picker("Privacy", selection: $privacy) {
+                            Text("All labels").tag(nil as RecordingPrivacy?)
+                            ForEach(RecordingPrivacy.allCases) { Text($0.displayName).tag(Optional($0)) }
+                        }
+                        Picker("Type", selection: $kind) {
+                            Text("All types").tag(nil as RecordingKind?)
+                            ForEach(RecordingKind.allCases) { Text($0.displayName).tag(Optional($0)) }
+                        }
+                        Picker("Language", selection: $language) {
+                            Text("All languages").tag(nil as String?)
+                            ForEach(Set(historyStore.transcripts.map(\.language)).sorted(), id: \.self) {
+                                Text($0.isEmpty ? "Unknown" : $0.uppercased()).tag(Optional($0))
+                            }
+                        }
+                        Picker("Recorded", selection: $days) {
+                            Text("Any time").tag(0)
+                            ForEach([7, 30, 90, 365], id: \.self) { Text("Last \($0) days").tag($0) }
+                        }
+                        Divider()
+                        Button("Clear Filters", action: resetFilters)
+                    } label: { Label("Filters", systemImage: "line.3.horizontal.decrease.circle") }
+                    .labelStyle(.iconOnly).menuStyle(.borderlessButton).fixedSize()
+                }
+                if !filterSummary.isEmpty {
+                    HStack {
+                        Text(filterSummary).font(.caption).lineLimit(2)
+                        Spacer()
+                        Button("Clear", action: resetFilters).controlSize(.small)
+                    }
+                }
 
                 Picker("Filter", selection: self.$filter) {
                     ForEach(TranscriptLibraryFilter.allCases) { filter in
@@ -114,12 +151,12 @@ struct TranscriptLibraryView: View {
                     description: Text("Record a meeting or drop audio files into the incoming folder.")
                 )
                 .frame(maxHeight: .infinity)
-            } else if self.filteredTranscripts.isEmpty {
+            } else if filtered.isEmpty {
                 ContentUnavailableView.search(text: self.searchQuery)
                     .frame(maxHeight: .infinity)
             } else {
                 List(selection: self.$selection.selectedID) {
-                    ForEach(self.sections) { section in
+                    ForEach(TranscriptLibraryOrganizer.sections(from: filtered)) { section in
                         Section(section.title) {
                             ForEach(section.transcripts) { transcript in
                                 TranscriptLibraryRow(transcript: transcript)
@@ -137,7 +174,7 @@ struct TranscriptLibraryView: View {
             Divider()
 
             HStack {
-                Text(TranscriptLibraryOrganizer.summary(of: self.filteredTranscripts))
+                Text(TranscriptLibraryOrganizer.summary(of: filtered))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -154,11 +191,24 @@ struct TranscriptLibraryView: View {
         }
     }
 
+    private var filterSummary: String {
+        [privacy?.displayName, kind?.displayName, language?.uppercased(), days > 0 ? "\(days) days" : nil]
+            .compactMap { $0 }.joined(separator: " · ")
+    }
+
+    private func resetFilters() {
+        filter = .all
+        privacy = nil
+        kind = nil
+        language = nil
+        days = 0
+    }
+
     private var searchField: some View {
         HStack(spacing: 7) {
             Image(systemName: "magnifyingglass")
                 .foregroundStyle(.secondary)
-            TextField("Search titles, files, and notes", text: self.$searchQuery)
+            TextField("Search transcripts and notes", text: self.$searchQuery)
                 .textFieldStyle(.plain)
                 .focused(self.$isSearchFocused)
             if !self.searchQuery.isEmpty {
@@ -274,6 +324,10 @@ private struct TranscriptLibraryRow: View {
                 }
 
                 Text(self.transcript.formattedDuration)
+                if transcript.localOnly { Image(systemName: "lock.fill").help("Local only") }
+                if let label = transcript.recordingClassification {
+                    Text("\(label.privacy.displayName) · \(label.kind.displayName)").lineLimit(1)
+                }
 
                 if self.transcript.speakerCount > 0 {
                     Text("·")

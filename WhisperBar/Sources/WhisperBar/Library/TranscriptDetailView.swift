@@ -12,6 +12,9 @@ enum SpeakerPalette {
 @MainActor
 struct TranscriptDetailView: View {
     @StateObject private var store: TranscriptDetailStore
+    @StateObject private var player = RecordingPlayer()
+    @State private var jump: Int?
+    @State private var jumpRevision = 0
     let onReprocess: (Transcript) -> Void
     @State private var searchQuery = ""
     @State private var editingSegmentID: Int?
@@ -50,6 +53,7 @@ struct TranscriptDetailView: View {
     var body: some View {
         VStack(spacing: 0) {
             self.header
+            if let url = store.audioURL, !store.isDraft { PlaybackBar(player: player, url: url) }
             Divider()
             HSplitView {
                 self.transcriptPane
@@ -67,6 +71,7 @@ struct TranscriptDetailView: View {
                 .hidden()
         )
         .onDisappear {
+            player.pause()
             self.store.saveNoteNow()
         }
         .sheet(isPresented: self.$isGoogleDocsExportPresented) {
@@ -231,6 +236,9 @@ struct TranscriptDetailView: View {
             }
             .help("Set the recording’s privacy and type")
 
+            if store.localOnly {
+                Label("Local only", systemImage: "lock.fill").foregroundStyle(.secondary)
+            } else {
             Button {
                 self.isLunaConfirmationPresented = true
             } label: {
@@ -247,15 +255,11 @@ struct TranscriptDetailView: View {
             Button {
                 self.isRuleConfirmationPresented = true
             } label: {
-                Label("Apply Recording Rules…", systemImage: "arrow.triangle.branch")
+                Label("Rules & Receipts…", systemImage: "arrow.triangle.branch")
             }
-            .disabled(self.store.isClassifyingRecording || classification == nil || classification?.privacy == .uncertain)
-            .help("Apply rules after choosing Private or Work")
-            .alert("Apply Recording Rules?", isPresented: self.$isRuleConfirmationPresented) {
-                Button("Apply Rules") { self.store.applyRecordingRules() }
-                Button("Cancel", role: .cancel) {}
-            } message: {
-                Text("Matching rules may copy files or run scripts. Rules that need generated notes may send the transcript to your configured Codex provider.")
+            .sheet(isPresented: self.$isRuleConfirmationPresented) {
+                RecordingRulePreview(store: store)
+            }
             }
 
             if self.store.isClassifyingRecording {
@@ -433,7 +437,7 @@ struct TranscriptDetailView: View {
             } label: {
                 Label("Google Docs…", systemImage: "doc.badge.plus")
             }
-            .disabled(self.store.generatedMeetingNotes.isEmpty)
+            .disabled(store.localOnly || self.store.generatedMeetingNotes.isEmpty)
             .help("Create and optionally share a Google Docs version of the generated notes")
 
             Button {
@@ -484,11 +488,16 @@ struct TranscriptDetailView: View {
             VStack(spacing: 0) {
                 self.searchBar
 
+                ScrollViewReader { reader in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 8) {
                         ForEach(self.visibleSegments) { segment in
                             TranscriptSegmentRow(
                                 segment: segment,
+                                isHighlighted: player.playing
+                                    ? player.position >= segment.start && player.position < segment.end
+                                    : jump == segment.id,
+                                onPlay: store.audioURL == nil || store.isDraft ? nil : { player.play(from: segment.start) },
                                 speakerColor: segment.speaker.map { speaker in
                                     SpeakerPalette.color(
                                         at: self.store.colorIndex(forSpeaker: speaker)
@@ -501,10 +510,13 @@ struct TranscriptDetailView: View {
                                 onCommit: { self.commitEdit(segment) },
                                 onCancel: { self.cancelEdit() }
                             )
+                            .id(segment.id)
                         }
                     }
                     .padding(.horizontal, 20)
                     .padding(.bottom, 20)
+                }
+                .onChange(of: jumpRevision) { if let jump { reader.scrollTo(jump, anchor: .center) } }
                 }
             }
         }
@@ -598,7 +610,10 @@ struct TranscriptDetailView: View {
                 }
             }
 
-            if self.store.isGeneratingMeetingNotes {
+            if store.localOnly {
+                Label("Local only · write your own notes below", systemImage: "lock")
+                    .foregroundStyle(.secondary)
+            } else if self.store.isGeneratingMeetingNotes {
                 VStack(spacing: 10) {
                     ProgressView()
                     Text("Codex is turning the transcript into structured notes…")
@@ -619,7 +634,21 @@ struct TranscriptDetailView: View {
                 .frame(maxWidth: .infinity, minHeight: 130)
             } else {
                 ScrollView {
-                    MeetingNotesMarkdownView(markdown: self.store.generatedMeetingNotes)
+                    let current = store.citationsCurrent
+                    if !current, store.generatedFingerprint != nil {
+                        Text("Transcript changed. Regenerate notes to refresh references.").font(.caption).foregroundStyle(.orange)
+                    }
+                    MeetingNotesMarkdownView(markdown: current
+                        ? NoteCitation.linkify(store.generatedMeetingNotes) : store.generatedMeetingNotes)
+                        .environment(\.openURL, OpenURLAction { url in
+                            guard url.scheme == "whisperbar-source" else { return .systemAction }
+                            guard current, let segment = NoteCitation.segment(for: url, in: store.segments) else { return .discarded }
+                            searchQuery = ""
+                            jump = segment.id
+                            jumpRevision += 1
+                            if store.audioURL != nil { player.play(from: segment.start) }
+                            return .handled
+                        })
                         .padding(.vertical, 4)
                 }
                 .frame(minHeight: 130)
@@ -724,6 +753,8 @@ struct TranscriptDetailView: View {
 @MainActor
 private struct TranscriptSegmentRow: View {
     let segment: EditableTranscriptSegment
+    let isHighlighted: Bool
+    let onPlay: (() -> Void)?
     let speakerColor: Color?
     let isEditable: Bool
     let isEditing: Bool
@@ -736,7 +767,10 @@ private struct TranscriptSegmentRow: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
-            Text(self.segment.timestamp)
+            Button(self.segment.timestamp) { onPlay?() }
+                .buttonStyle(.plain)
+                .disabled(onPlay == nil)
+                .help(onPlay == nil ? "Audio unavailable" : "Play from this line")
                 .font(.caption.monospacedDigit().weight(.medium))
                 .foregroundStyle(Color.accentColor)
                 .frame(width: 52, alignment: .trailing)
@@ -787,7 +821,7 @@ private struct TranscriptSegmentRow: View {
         .overlay(
             RoundedRectangle(cornerRadius: 10)
                 .stroke(
-                    self.isEditing
+                    self.isEditing || isHighlighted
                         ? Color.accentColor.opacity(0.55)
                         : Color.primary.opacity(0.08)
                 )

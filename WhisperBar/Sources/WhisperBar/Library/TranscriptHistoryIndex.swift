@@ -6,9 +6,13 @@ enum TranscriptHistoryIndex {
         paths: AppPaths = .live
     ) -> Transcript? {
         guard !baseName.isEmpty else { return nil }
-        return self.transcripts(paths: paths).first { transcript in
+        if let recent = self.transcripts(paths: paths).first(where: { transcript in
             self.baseName(ofTranscriptAt: transcript.transcriptPath) == baseName
-        }
+        }) { return recent }
+        guard baseName == (baseName as NSString).lastPathComponent else { return nil }
+        let txt = paths.transcripts.appendingPathComponent("\(baseName).txt")
+        let source = (try? TranscriptArtifacts.resolve(startingAt: txt))?.jsonURL ?? txt
+        return TranscriptArchive.read(source, paths: paths)
     }
 
     static func transcript(matching fileURL: URL, paths: AppPaths = .live) -> Transcript? {

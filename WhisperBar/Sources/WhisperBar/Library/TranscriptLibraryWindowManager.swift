@@ -27,7 +27,7 @@ final class TranscriptLibraryWindowManager {
             return
         }
 
-        let historyStore = self.historyStore ?? HistoryStore()
+        let historyStore = self.historyStore ?? HistoryStore(includeArchive: true)
         self.historyStore = historyStore
 
         let window = NSWindow(

@@ -10,10 +10,12 @@ final class HistoryStore: ObservableObject {
     let incomingFolder: URL
 
     private let historyFile: URL
+    private let archive: TranscriptArchive?
     private let noteRepository: TranscriptNoteRepository
     private var pollingTask: Task<Void, Never>?
 
-    init(paths: AppPaths = .live) {
+    init(paths: AppPaths = .live, includeArchive: Bool = false) {
+        self.archive = includeArchive ? TranscriptArchive(paths: paths) : nil
         self.transcriptsFolder = paths.transcripts
         self.incomingFolder = paths.incoming
         self.historyFile = paths.historyFile
@@ -21,36 +23,36 @@ final class HistoryStore: ObservableObject {
 
         Task { await self.loadHistory() }
         self.pollingTask = Task { @MainActor [weak self] in
-            while let self, !Task.isCancelled {
+            while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(3))
-                guard !Task.isCancelled else { return }
+                guard let self, !Task.isCancelled else { return }
                 await self.loadHistory()
             }
         }
     }
 
-    func loadHistory() async {
-        guard FileManager.default.fileExists(atPath: self.historyFile.path) else {
-            self.transcripts = []
-            self.error = nil
-            return
-        }
-
+    func loadHistory(force: Bool = false) async {
+        var recent: [Transcript] = []
         do {
-            let data = try Data(contentsOf: self.historyFile)
-            let decoded = try JSONDecoder().decode([String: [Transcript]].self, from: data)
-            self.transcripts = (decoded["transcripts"] ?? [])
-                .map(self.addingNoteMetadata)
-                .sorted { ($0.completedDate ?? .distantPast) > ($1.completedDate ?? .distantPast) }
+            if FileManager.default.fileExists(atPath: historyFile.path) {
+                let data = try Data(contentsOf: historyFile)
+                recent = try JSONDecoder().decode([String: [Transcript]].self, from: data)["transcripts"] ?? []
+            }
             self.error = nil
         } catch {
             self.error = "Could not read transcript history: \(error.localizedDescription)"
+        }
+        if let archive {
+            if let entries = await archive.load(recent: recent, force: force) { self.transcripts = entries }
+        } else if self.error == nil {
+            self.transcripts = recent.map(self.addingNoteMetadata)
+                .sorted { ($0.completedDate ?? .distantPast) > ($1.completedDate ?? .distantPast) }
         }
     }
 
     func refresh() async {
         self.isLoading = true
-        await self.loadHistory()
+        await self.loadHistory(force: true)
         self.isLoading = false
     }
 
