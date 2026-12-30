@@ -68,6 +68,10 @@ struct TranscriptNoteDocument: Codable, Equatable, Sendable {
     var ruleReceipts: [RecordingRuleReceipt]?
     var archivedRecordingPath: String?
     var discardedOriginal: Bool?
+    var captureReport: CaptureReport?
+    var reviewedCapture: Bool?
+    var structuredNotes: GeneratedMeetingNotes?
+    var completedActions: Set<String>?
     let createdAt: Date
     var updatedAt: Date
 
@@ -94,6 +98,15 @@ struct TranscriptNoteRepository: Sendable {
 
     init(paths: AppPaths = .live) {
         self.paths = paths
+    }
+
+    @MainActor
+    func update(_ reference: TranscriptNoteReference, change: (inout TranscriptNoteDocument) -> Void) throws {
+        var document = try load(reference: reference)
+        change(&document)
+        document.updatedAt = .now
+        try write(document, reference: reference)
+        NotificationCenter.default.post(name: .transcriptNoteDidChange, object: reference.baseName)
     }
 
     func load(reference: TranscriptNoteReference) throws -> TranscriptNoteDocument {
@@ -252,10 +265,12 @@ struct TranscriptNoteRepository: Sendable {
         markdown: String,
         language: MeetingNotesLanguage,
         sourceFingerprint: String,
+        structured: GeneratedMeetingNotes? = nil,
         now: Date = Date()
     ) throws -> TranscriptNoteDocument {
         var document = try self.load(reference: reference)
         document.generatedNotes = MeetingNotesMarkdown.standalone(markdown)
+        document.structuredNotes = structured
         document.generatedNotesLanguage = language
         document.generatedAt = now
         document.generatedFromTranscriptFingerprint = sourceFingerprint

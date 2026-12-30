@@ -460,9 +460,13 @@ final class NativeTranscriptionStore: ObservableObject {
             }
             self.activeRecordingTarget = target
             self.activeRecordingStartedAt = startedAt
+            CapturePanel.shared.show(recorder: meetingRecorder) { [weak self] in
+                Task { await self?.stopMeetingRecording() }
+            }
             self.enrichActiveRecording()
 
         case .finishing, .monitoring, .stopped, .error:
+            CapturePanel.shared.hide()
             if case .error = state, !meetingRecorder.isRecording { recoveries = CaptureRecovery.scan(paths: paths) }
             if let reference = self.recordingNotificationReference {
                 NotificationManager.shared.dismissRecordingNotification(reference: reference)

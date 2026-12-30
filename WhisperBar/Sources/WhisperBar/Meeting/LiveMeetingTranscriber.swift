@@ -34,6 +34,10 @@ final class LiveMeetingAudioBuffer: @unchecked Sendable {
         self.microphoneResampler.reset()
     }
 
+    func skipPause(_ seconds: TimeInterval) {
+        lock.withLock { startedAt = startedAt?.addingTimeInterval(seconds) }
+    }
+
     func append(
         _ buffer: AVAudioPCMBuffer,
         source: LiveMeetingAudioSource,

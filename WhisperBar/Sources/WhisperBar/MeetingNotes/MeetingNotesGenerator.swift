@@ -327,7 +327,8 @@ struct MeetingNotesService: Sendable {
             reference: reference,
             markdown: generated.markdown(language: language, timestamps: Set(snapshot.excerpts.map(\.timestamp))),
             language: language,
-            sourceFingerprint: sourceFingerprint
+            sourceFingerprint: sourceFingerprint,
+            structured: generated
         )
     }
 }

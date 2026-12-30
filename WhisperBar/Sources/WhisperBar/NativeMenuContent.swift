@@ -448,7 +448,7 @@ struct MeetingRecordingSection: View {
                         .font(.caption)
                 }
 
-            case let .recording(target, startedAt):
+            case let .recording(target, _):
                 HStack {
                     Image(systemName: "record.circle.fill")
                         .foregroundStyle(.red)
@@ -457,7 +457,8 @@ struct MeetingRecordingSection: View {
                         .font(.headline)
                     Spacer()
                     TimelineView(.periodic(from: .now, by: 1)) { context in
-                        Text(Self.duration(from: startedAt, to: context.date))
+                        let time = store.meetingRecorder.timeline
+                        Text(Duration.seconds(time.elapsed(at: context.date)).formatted(.time(pattern: .minuteSecond)))
                             .font(.caption)
                             .monospacedDigit()
                     }
@@ -516,6 +517,7 @@ struct MeetingRecordingSection: View {
                         .lineLimit(2)
                 }
 
+                CaptureButtons(recorder: store.meetingRecorder)
                 HStack(spacing: 12) {
                     Button {
                         Task { await self.store.stopMeetingRecording() }
@@ -644,11 +646,6 @@ struct MeetingRecordingSection: View {
         self.microphoneDevices = MicrophoneDevices.inputDevices().sorted {
             $0.name.localizedStandardCompare($1.name) == .orderedAscending
         }
-    }
-
-    private static func duration(from start: Date, to end: Date) -> String {
-        let elapsed = max(0, Int(end.timeIntervalSince(start)))
-        return String(format: "%02d:%02d", elapsed / 60, elapsed % 60)
     }
 
     private static func openPrivacySettings(_ permission: String) {
@@ -853,7 +850,7 @@ struct NativeStatusSection: View {
     }
 }
 
-private struct MeetingAudioLevelMeters: View {
+struct MeetingAudioLevelMeters: View {
     let levels: MeetingAudioLevels
     let systemAudioLabel: String?
 

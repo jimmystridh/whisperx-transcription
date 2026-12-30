@@ -316,8 +316,10 @@ final class TranscriptionPipeline: ObservableObject {
             self.warning = nil
             var jobSettings = queuedJob.settings ?? self.settings
             let intake: RecordingIntake?
+            let capture: CaptureLink?
             do {
                 intake = queuedJob.preservesSource ? nil : try RecordingIntake.read(for: url)
+                capture = queuedJob.preservesSource || intake != nil ? nil : try CaptureLink.read(for: url, repository: noteRepository)
                 if let intake {
                     let reference = TranscriptNoteReference(documentID: intake.documentID, baseName: intake.baseName,
                                                             originalFilename: url.lastPathComponent, paths: paths)
@@ -338,7 +340,7 @@ final class TranscriptionPipeline: ObservableObject {
             let liveDraft = queuedJob.historyID == nil
                 ? self.existingLiveDraft(for: url)
                 : nil
-            let historyID = queuedJob.historyID ?? intake?.documentID ?? liveDraft?.historyID ?? UUID().uuidString
+            let historyID = queuedJob.historyID ?? intake?.documentID ?? capture?.documentID ?? liveDraft?.historyID ?? UUID().uuidString
 
             let job = Task { @MainActor in
                 try await self.process(
@@ -346,7 +348,7 @@ final class TranscriptionPipeline: ObservableObject {
                     settings: jobSettings,
                     historyID: historyID,
                     liveDraft: liveDraft?.historyID == historyID ? liveDraft : nil,
-                    baseNameOverride: queuedJob.baseName ?? intake?.baseName,
+                    baseNameOverride: queuedJob.baseName ?? intake?.baseName ?? capture?.baseName,
                     originalFilenameOverride: queuedJob.originalFilename,
                     allowsDraft: queuedJob.allowsDraft,
                     preservesSource: queuedJob.preservesSource
@@ -358,6 +360,7 @@ final class TranscriptionPipeline: ObservableObject {
                 try await job.value
                 if !queuedJob.preservesSource {
                     if intake != nil { try? FileManager.default.removeItem(at: RecordingIntake.marker(for: url)) }
+                    if capture != nil { try? FileManager.default.removeItem(at: url.appendingPathExtension("capture")) }
                     self.onFileFinished?(url, true)
                 }
             } catch is CancellationError {
@@ -627,7 +630,9 @@ final class TranscriptionPipeline: ObservableObject {
         if preservesSource {
             if allowsWorkflow { self.onFinalTranscript?(finalTranscript) }
         } else {
-            let archivedURL = try self.handlePostTranscription(sourceURL: url)
+            let note = try? noteRepository.load(reference: reference)
+            let discard = note?.documentID == historyID && note?.captureReport?.retention == .transcript
+            let archivedURL = try self.handlePostTranscription(sourceURL: url, discard: discard)
             do {
                 try self.noteRepository.saveArchivedRecording(reference: reference, url: archivedURL)
             } catch {
@@ -898,10 +903,10 @@ final class TranscriptionPipeline: ObservableObject {
         return preferredOutput
     }
 
-    private func handlePostTranscription(sourceURL: URL) throws -> URL? {
+    private func handlePostTranscription(sourceURL: URL, discard: Bool) throws -> URL? {
         let marker = self.paths.incoming.appendingPathComponent(sourceURL.lastPathComponent + ".noarchive")
 
-        if FileManager.default.fileExists(atPath: marker.path) {
+        if discard || FileManager.default.fileExists(atPath: marker.path) {
             try FileManager.default.removeItem(at: sourceURL)
             try? FileManager.default.removeItem(at: marker)
             return nil

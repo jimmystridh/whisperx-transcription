@@ -4,6 +4,12 @@ import Foundation
 final class MicrophoneGate: @unchecked Sendable {
     private let lock = NSLock()
     private var muted = false
+    private var paused = false
+
+    var isPaused: Bool {
+        get { lock.withLock { paused } }
+        set { lock.withLock { paused = newValue } }
+    }
 
     var isMuted: Bool {
         get { self.lock.withLock { self.muted } }
