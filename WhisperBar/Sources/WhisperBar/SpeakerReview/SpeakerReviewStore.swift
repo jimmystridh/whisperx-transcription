@@ -13,7 +13,7 @@ final class SpeakerReviewStore: ObservableObject {
 
     private let writer: ManuscriptWriter
     private var undoSnapshot: Data?
-    private var undoEmbeddings: [String: [Float]] = [:]
+    private var renamedLabels: (old: String, new: String)?
     private let personalization: Personalization
     let invitees: Set<String>
     let privacy: RecordingPrivacy
@@ -89,7 +89,7 @@ final class SpeakerReviewStore: ObservableObject {
         _ = try updatedDocument.renameSpeaker(from: oldLabel, to: resolvedName)
         let embeddings = personalization.embeddings(for: jsonURL)
         try self.writer.save(updatedDocument)
-        undoEmbeddings = embeddings
+        renamedLabels = existingSpeaker == nil ? (oldLabel, resolvedName) : nil
         var renamed = embeddings
         if let value = renamed.removeValue(forKey: oldLabel), existingSpeaker == nil {
             renamed[resolvedName] = value
@@ -117,8 +117,12 @@ final class SpeakerReviewStore: ObservableObject {
         }
 
         let restoredDocument = try ManuscriptDocument(data: undoSnapshot)
+        var embeddings = personalization.embeddings(for: jsonURL)
+        if let renamedLabels, let value = embeddings.removeValue(forKey: renamedLabels.new) {
+            embeddings[renamedLabels.old] = value
+        }
         try self.writer.save(restoredDocument)
-        personalization.stage(undoEmbeddings, for: jsonURL)
+        personalization.stage(embeddings, for: jsonURL)
         microphoneLabel = previousMicrophoneLabel
         NotificationCenter.default.post(name: .transcriptNoteDidChange, object: title)
         self.document = restoredDocument

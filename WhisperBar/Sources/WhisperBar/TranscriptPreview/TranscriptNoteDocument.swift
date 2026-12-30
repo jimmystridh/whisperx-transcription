@@ -102,7 +102,12 @@ struct TranscriptNoteRepository: Sendable {
 
     @MainActor
     func update(_ reference: TranscriptNoteReference, change: (inout TranscriptNoteDocument) -> Void) throws {
+        guard !reference.baseName.isEmpty, reference.baseName == (reference.baseName as NSString).lastPathComponent,
+              !reference.baseName.hasPrefix(".") else { throw RecordingPreset.PresetError.missingPolicy }
         var document = try load(reference: reference)
+        guard document.documentID == reference.documentID, document.baseName == reference.baseName else {
+            throw RecordingPreset.PresetError.missingPolicy
+        }
         change(&document)
         document.updatedAt = .now
         try write(document, reference: reference)

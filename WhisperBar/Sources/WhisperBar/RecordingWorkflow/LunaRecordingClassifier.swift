@@ -33,6 +33,15 @@ struct LunaRecordingClassifier: RecordingClassifying {
         )
         let prompt = "Classify this recording from the supplied data.\n"
             + String(decoding: try JSONEncoder().encode(input), as: UTF8.self)
+        let response = try await request(prompt, instructions: Self.instructions, schema: Self.outputSchema)
+        guard let decoded = try? JSONDecoder().decode(RecordingClassification.self, from: response)
+        else { throw ClassifierError.invalidResponse }
+        let normalized = decoded.normalized
+        guard !normalized.title.isEmpty else { throw ClassifierError.invalidResponse }
+        return normalized
+    }
+
+    func request(_ prompt: String, instructions: String, schema: JSONObject) async throws -> Data {
         let codex = try await Codex.connect(configuration: CodexConfiguration(
             codexBinary: self.executable,
             configOverrides: [
@@ -44,14 +53,14 @@ struct LunaRecordingClassifier: RecordingClassifying {
             workingDirectory: FileManager.default.temporaryDirectory,
             environment: CodexAppEnvironment.forExecutable(self.executable),
             clientName: "whisperbar",
-            clientTitle: "WhisperBar Recording Classifier",
+            clientTitle: "WhisperBar",
             approvalHandler: { _, _ in ["decision": "decline"] }
         ))
 
         do {
             let thread = try await codex.threadStart(options: ThreadStartOptions(
                 approvalMode: .denyAll,
-                baseInstructions: Self.instructions,
+                baseInstructions: instructions,
                 ephemeral: true,
                 model: Self.model,
                 sandbox: .readOnly
@@ -61,18 +70,14 @@ struct LunaRecordingClassifier: RecordingClassifying {
                     approvalMode: .denyAll,
                     effort: .low,
                     model: Self.model,
-                    outputSchema: Self.outputSchema,
+                    outputSchema: schema,
                     sandbox: .readOnly,
                     summary: ReasoningSummary.none
                 ))
             }
-            guard let response = result.finalResponse,
-                  let decoded = try? JSONDecoder().decode(RecordingClassification.self, from: Data(response.utf8))
-            else { throw ClassifierError.invalidResponse }
-            let normalized = decoded.normalized
-            guard !normalized.title.isEmpty else { throw ClassifierError.invalidResponse }
+            guard let response = result.finalResponse else { throw ClassifierError.invalidResponse }
             await codex.close()
-            return normalized
+            return Data(response.utf8)
         } catch {
             await codex.close()
             throw error

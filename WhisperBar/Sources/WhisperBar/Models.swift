@@ -33,6 +33,9 @@ struct Transcript: Identifiable, Codable, Sendable {
     var localOnly = false
     var searchText = ""
     var participantNames = ""
+    var note: TranscriptNoteDocument?
+    var indexedSegments: [EditableTranscriptSegment] = []
+    var indexedFingerprint: String?
 
     init(
         id: String,
@@ -160,6 +163,7 @@ struct Transcript: Identifiable, Codable, Sendable {
 
     func applying(note: TranscriptNoteDocument, markdownURL: URL) -> Transcript {
         var transcript = self
+        transcript.note = note
         transcript.customTitle = note.title
         transcript.manualNotes = note.notes
         transcript.generatedMeetingNotes = note.generatedNotes ?? ""

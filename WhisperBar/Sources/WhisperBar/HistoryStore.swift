@@ -3,6 +3,7 @@ import Foundation
 @MainActor
 final class HistoryStore: ObservableObject {
     @Published var transcripts: [Transcript] = []
+    @Published private(set) var meetingRecords: [MeetingRecord] = []
     @Published var isLoading = false
     @Published var error: String?
 
@@ -43,7 +44,10 @@ final class HistoryStore: ObservableObject {
             self.error = "Could not read transcript history: \(error.localizedDescription)"
         }
         if let archive {
-            if let entries = await archive.load(recent: recent, force: force) { self.transcripts = entries }
+            if let entries = await archive.load(recent: recent, force: force) {
+                self.transcripts = entries
+                self.meetingRecords = await archive.meetingRecords(for: entries)
+            }
         } else if self.error == nil {
             self.transcripts = recent.map(self.addingNoteMetadata)
                 .sorted { ($0.completedDate ?? .distantPast) > ($1.completedDate ?? .distantPast) }

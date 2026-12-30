@@ -14,6 +14,10 @@ actor TranscriptArchive {
 
     init(paths: AppPaths) { self.paths = paths }
 
+    func meetingRecords(for entries: [Transcript]) -> [MeetingRecord] {
+        entries.filter { $0.success && !$0.isDraft }.map(MeetingRecord.init).sorted { $0.date > $1.date }
+    }
+
     func load(recent: [Transcript], force: Bool = false) -> [Transcript]? {
         let formats = paths.transcripts.appendingPathComponent("formats", isDirectory: true)
         let changes = [paths.historyFile, paths.transcripts, formats, paths.transcriptNotes].map(Self.modified)
@@ -58,7 +62,11 @@ actor TranscriptArchive {
         for var item in recent {
             let name = item.transcriptPath.isEmpty ? "" : TranscriptHistoryIndex.baseName(ofTranscriptAt: item.transcriptPath)
             if let url = catalog.removeValue(forKey: name) {
-                item.searchText = indexed(url, name: name)?.searchText ?? ""
+                if let index = indexed(url, name: name) {
+                    item.searchText = index.searchText
+                    item.indexedSegments = index.indexedSegments
+                    item.indexedFingerprint = index.indexedFingerprint
+                }
             }
             append(item, name: name)
         }
@@ -83,9 +91,11 @@ actor TranscriptArchive {
         let note = TranscriptNoteRepository(paths: paths).loadIfExists(baseName: name)
         let document: EditableTranscriptDocument?
         let text: String
+        var fingerprint: String?
         if url.pathExtension == "json" {
             guard let data = try? Data(contentsOf: url), let parsed = try? EditableTranscriptDocument(data: data) else { return nil }
             document = parsed
+            fingerprint = TranscriptFingerprint.make(from: data)
             text = parsed.segments.map { ($0.speaker ?? "") + " " + $0.text }.joined(separator: "\n")
         } else {
             guard let plain = try? String(contentsOf: url, encoding: .utf8) else { return nil }
@@ -107,6 +117,8 @@ actor TranscriptArchive {
             success: true, error: nil, transcriptPhase: document?.phase ?? .final, modelName: document?.modelName
         )
         item.searchText = text
+        item.indexedSegments = document?.segments ?? []
+        item.indexedFingerprint = fingerprint
         return item
     }
 }

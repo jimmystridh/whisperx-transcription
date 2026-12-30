@@ -6,6 +6,134 @@ import Testing
 @Suite(.serialized)
 @MainActor
 struct TranscriptLibraryTests {
+    @Test
+    func legacyActionsStayDoneAcrossRefreshAndLinkOnlyToUnchangedSources() async throws {
+        let (root, paths) = try Self.temporaryPaths()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let item = try Self.writeTranscriptFixture(paths: paths, baseName: "prep")
+        let ref = TranscriptNoteReference(documentID: item.id, baseName: "prep", originalFilename: item.originalFilename, paths: paths)
+        let repo = TranscriptNoteRepository(paths: paths)
+        let context = Self.calendarContext()
+        try repo.enrich(reference: ref, calendarContext: context)
+        let fingerprint = try #require(TranscriptFingerprint.make(from: ref.jsonURL))
+        try repo.saveGenerated(reference: ref, markdown: """
+        ## Sammanfattning
+
+        Vi lanserar.
+
+        ## Beslut
+
+        - Lansera 〔0:00〕
+
+        ## Åtgärder
+
+        | Åtgärd | Ansvarig | Deadline |
+        | --- | --- | --- |
+        | Publicera 〔0:02〕 | Grace Hopper | Fredag |
+        """, language: .swedish, sourceFingerprint: fingerprint)
+        let archive = TranscriptArchive(paths: paths)
+        let first = try #require(await archive.load(recent: [item])?.first)
+        let record = MeetingRecord(first)
+        #expect(record.names == ["Grace Hopper"])
+        #expect(record.memory.summary == "Vi lanserar.")
+        #expect(record.memory.decisions.first?.timestamp == "0:00")
+        let action = try #require(record.actions.first)
+        #expect(action.time == 2 && action.item.owner == "Grace Hopper")
+        #expect(action.item.deadline == "Fredag" && !action.done)
+        let event = UpcomingCalendarEvent(id: context.eventIdentifier, title: context.title,
+            startDate: context.endDate, endDate: .distantFuture, meetingURL: context.meetingURL, calendarColorHex: nil)
+        #expect(MeetingRecord.prep(for: event, in: [record]).map(\.id) == [record.id])
+        var otherAccount = event
+        otherAccount.accountName = "another@example.com"
+        #expect(MeetingRecord.prep(for: otherAccount, in: [record]).isEmpty)
+        var next = first
+        next.note?.calendarContext = CalendarMeetingContext(eventIdentifier: context.eventIdentifier,
+            title: context.title, startDate: context.startDate.addingTimeInterval(60), endDate: context.endDate,
+            calendarName: context.calendarName, accountName: context.accountName, providerName: context.providerName,
+            organizer: nil, participants: [], meetingURL: context.meetingURL, location: nil)
+        let prep = MeetingRecord.prep(for: event, in: [record, MeetingRecord(next)])
+        #expect(prep.first?.date == context.startDate.addingTimeInterval(60))
+        try action.setDone(true, repository: repo)
+        let store = TranscriptDetailStore(transcript: first, paths: paths)
+        try store.updateSegment(id: 1, text: "Revised")
+        let edited = try #require(await archive.load(recent: [item], force: true)?.first)
+        let changed = try #require(MeetingRecord(edited).actions.first)
+        #expect(changed.done && changed.time == nil)
+        try changed.setDone(false, repository: repo)
+        #expect(try repo.load(reference: ref).completedActions?.isEmpty == true)
+    }
+
+    @Test
+    func scopedSearchRejectsStaleAndLocalOnlySourcesBeforeSending() async throws {
+        let (root, paths) = try Self.temporaryPaths()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let repo = TranscriptNoteRepository(paths: paths)
+        for name in ["work", "diary", "unclassified"] {
+            let item = try Self.writeTranscriptFixture(paths: paths, baseName: name)
+            let ref = TranscriptNoteReference(documentID: item.id, baseName: name, originalFilename: item.originalFilename, paths: paths)
+            if name == "work" { try repo.savePreset(.meeting, reference: ref) }
+            if name == "diary" { try repo.savePreset(.diary, reference: ref) }
+        }
+        let archive = TranscriptArchive(paths: paths)
+        let items = try #require(await archive.load(recent: []))
+        #expect(items.count == 3)
+        #expect(items.first { $0.id == "work" }?.privacy == .work)
+        #expect(items.first { $0.id == "work" }?.indexedSegments.count == 2)
+        let search = RecordingSearch()
+        let work = try await search.search("What was the opening line?", scope: .work, transcripts: items)
+        let personal = try await search.search("opening", scope: .private, transcripts: items)
+        #expect(work.count == 1)
+        #expect(personal.count == 1)
+        let hit = try #require(work.first)
+        #expect(hit.start == 0 && hit.canSend)
+        try hit.verify(scope: .work, repository: repo)
+        let local = try #require(personal.first)
+        #expect(!local.canSend)
+        #expect(throws: RecordingSearchError.self) { try local.verify(scope: .private, repository: repo) }
+        #expect(throws: RecordingSearchError.self) { try hit.verify(scope: .private, repository: repo) }
+        let store = TranscriptDetailStore(transcript: hit.transcript, paths: paths)
+        try store.updateSegment(id: 0, text: "Different")
+        #expect(throws: RecordingSearchError.self) { try hit.verify(scope: .work, repository: repo) }
+        let refreshed = try #require(await archive.load(recent: [], force: true))
+        #expect(try await search.search("opening", scope: .work, transcripts: refreshed).isEmpty)
+    }
+
+    @Test
+    func profileEnrollmentIsOptionalScopedAndIndividuallyDeletable() throws {
+        let (root, paths) = try Self.temporaryPaths()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let model = Personalization(paths: paths, defaults: defaults)
+        let item = try Self.writeTranscriptFixture(paths: paths, baseName: "review")
+        let url = paths.transcripts.appendingPathComponent("formats/review.json")
+        let profile = VoiceProfile(name: "Anna", scope: .work, embedding: [1, 0])
+        model.stage(["SPEAKER_00": profile.embedding], for: url)
+        #expect(model.embeddings(for: url).isEmpty)
+        model.setEnabled(true)
+        model.stage(["SPEAKER_00": profile.embedding, "SPEAKER_01": [0, 1]], for: url)
+        model.enroll(profile)
+        let restored = Personalization(paths: paths, defaults: defaults)
+        #expect(restored.profiles == [profile] && restored.embeddings(for: url).isEmpty)
+        #expect(VoiceProfile.suggest([1, 0], profiles: model.profiles, scope: .work, invitees: []) == "Anna")
+        #expect(VoiceProfile.suggest([1, 0], profiles: model.profiles, scope: .private, invitees: []) == nil)
+        #expect(VoiceProfile.suggest([0, 0], profiles: model.profiles, scope: .work, invitees: ["Anna"]) == nil)
+        model.enroll(.init(name: "Bo", scope: .work, embedding: [1, 0.1]))
+        #expect(VoiceProfile.suggest([1, 0], profiles: model.profiles, scope: .work, invitees: ["Anna"]) == nil)
+        model.removeProfile(profile.id)
+        #expect(model.profiles.map(\.name) == ["Bo"])
+        let review = try SpeakerReviewStore(fileURL: URL(fileURLWithPath: item.transcriptPath), paths: paths, personalization: model)
+        try review.renameSpeaker("SPEAKER_00", to: "Anna")
+        #expect(review.embedding(for: "SPEAKER_01") == [0, 1])
+        #expect(!String(decoding: try Data(contentsOf: url), as: UTF8.self).contains("embedding"))
+        model.setEnabled(false)
+        #expect(review.embedding(for: "SPEAKER_01") == nil)
+        model.setEnabled(true)
+        try review.undoLastRename()
+        #expect(review.embedding(for: "SPEAKER_00") == nil)
+    }
+
     // MARK: Filtering and search
 
     @Test
