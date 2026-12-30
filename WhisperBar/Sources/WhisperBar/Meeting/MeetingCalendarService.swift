@@ -130,7 +130,7 @@ enum CalendarAttendanceResolver {
     }
 }
 
-private extension CalendarParticipant {
+extension CalendarParticipant {
     var attendanceStatus: CalendarAttendanceStatus {
         switch self.status.lowercased() {
         case "pending": .pending
@@ -545,7 +545,8 @@ final class MeetingCalendarService: ObservableObject {
                     endDate: candidate.endDate,
                     meetingURL: candidate.meetingURL,
                     calendarColorHex: Self.hexString(from: event.calendar.cgColor),
-                    attendanceStatus: attendanceStatus
+                    attendanceStatus: attendanceStatus,
+                    accountName: candidate.accountName
                 )
             }
             .sorted { $0.startDate < $1.startDate }

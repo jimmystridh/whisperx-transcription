@@ -9,6 +9,8 @@ struct SpeakerReviewView: View {
     @State private var proposedName = ""
     @State private var searchQuery = ""
     @State private var errorMessage: String?
+    @ObservedObject private var personalization = Personalization.shared
+    @State private var saveVoice = false
 
     private var selectedSummary: ManuscriptSpeaker? {
         self.store.speakers.first { $0.label == self.selectedSpeaker }
@@ -34,6 +36,7 @@ struct SpeakerReviewView: View {
         }
         .onChange(of: self.selectedSpeaker) {
             self.prepareRenameField()
+            saveVoice = false
             self.searchQuery = ""
         }
         .onChange(of: self.store.revision) {
@@ -200,6 +203,21 @@ struct SpeakerReviewView: View {
                     .foregroundStyle(.secondary)
             }
 
+            HStack {
+                if speaker.isGeneric, let name = store.suggestion(for: speaker.label) {
+                    Button("Possible match: \(name) · Use name") { proposedName = name }
+                        .help(store.microphoneLabel == speaker.label ? "Based on microphone-only speech" : "Based on local voice similarity")
+                }
+                if !store.invitees.isEmpty {
+                    Menu("Calendar invitees") {
+                        ForEach(store.invitees.sorted(), id: \.self) { name in Button(name) { proposedName = name } }
+                    }.fixedSize()
+                }
+            }
+            if personalization.enabled, store.privacy != .uncertain, store.embedding(for: speaker.label) != nil {
+                Toggle("Save or replace this person’s local \(store.privacy.displayName) voice profile when naming (with permission)",
+                       isOn: $saveVoice).font(.caption)
+            }
             HStack(spacing: 10) {
                 TextField("Enter this person’s name", text: self.$proposedName)
                     .textFieldStyle(.roundedBorder)
@@ -280,7 +298,13 @@ struct SpeakerReviewView: View {
     private func renameSelectedSpeaker() {
         guard let selectedSpeaker else { return }
         do {
+            let embedding = saveVoice ? store.embedding(for: selectedSpeaker) : nil
             let newName = try self.store.renameSpeaker(selectedSpeaker, to: self.proposedName)
+            if let embedding {
+                personalization.enroll(.init(name: newName, scope: store.privacy, embedding: embedding))
+                errorMessage = personalization.failure
+            }
+            saveVoice = false
             self.selectedSpeaker = newName
             self.proposedName = newName
         } catch {

@@ -5,6 +5,7 @@ import WhisperKit
 struct DiarizationOutput: Sendable {
     let segments: [AppTranscriptionSegment]
     let speakerCount: Int
+    var embeddings: [String: [Float]] = [:]
 }
 
 actor DiarizationEngine {
@@ -50,7 +51,10 @@ actor DiarizationEngine {
 
         return DiarizationOutput(
             segments: segments,
-            speakerCount: diarization.speakerCount
+            speakerCount: diarization.speakerCount,
+            embeddings: Dictionary(uniqueKeysWithValues: diarization.speakerCentroidEmbeddings.map {
+                (String(format: "SPEAKER_%02d", $0.key), $0.value)
+            })
         )
     }
 

@@ -13,13 +13,34 @@ final class SpeakerReviewStore: ObservableObject {
 
     private let writer: ManuscriptWriter
     private var undoSnapshot: Data?
+    private var undoEmbeddings: [String: [Float]] = [:]
+    private let personalization: Personalization
+    let invitees: Set<String>
+    let privacy: RecordingPrivacy
+    private(set) var microphoneLabel: String?
+    private var previousMicrophoneLabel: String?
 
-    init(fileURL: URL, fileManager: FileManager = .default) throws {
+    init(fileURL: URL, fileManager: FileManager = .default, paths: AppPaths = .live,
+         personalization: Personalization = .shared) throws {
         let artifacts = try TranscriptArtifacts.resolve(
             startingAt: fileURL,
             fileManager: fileManager
         )
-        let document = try ManuscriptDocument(data: Data(contentsOf: artifacts.jsonURL))
+        let data = try Data(contentsOf: artifacts.jsonURL)
+        let document = try ManuscriptDocument(data: data)
+        self.personalization = personalization
+        let repository = TranscriptNoteRepository(paths: paths)
+        let isLibraryFile = artifacts.jsonURL.deletingLastPathComponent().deletingLastPathComponent().standardizedFileURL
+            == paths.transcripts.standardizedFileURL
+        let note = isLibraryFile ? repository.loadIfExists(baseName: artifacts.baseName) : nil
+        privacy = note?.recordingClassification?.privacy ?? .uncertain
+        invitees = Set((note?.calendarContext?.participants ?? []).filter {
+            !$0.isCurrentUser && $0.attendanceStatus != .declined
+        }.map(\.displayName))
+        if let seconds = note?.captureReport?.microphoneSeconds, !seconds.isEmpty,
+           let transcript = try? EditableTranscriptDocument(data: data) {
+            microphoneLabel = VoiceProfile.microphoneSpeaker(transcript.segments, seconds: seconds)
+        }
 
         self.title = artifacts.baseName
         self.jsonURL = artifacts.jsonURL
@@ -29,6 +50,16 @@ final class SpeakerReviewStore: ObservableObject {
 
     var speakers: [ManuscriptSpeaker] {
         self.document.speakers
+    }
+
+    func embedding(for label: String) -> [Float]? {
+        personalization.embeddings(for: jsonURL)[label]
+    }
+
+    func suggestion(for label: String) -> String? {
+        if microphoneLabel == label { return "Me" }
+        guard let embedding = embedding(for: label) else { return nil }
+        return VoiceProfile.suggest(embedding, profiles: personalization.profiles, scope: privacy, invitees: invitees)
     }
 
     var identifiedSpeakerCount: Int {
@@ -56,7 +87,17 @@ final class SpeakerReviewStore: ObservableObject {
         let snapshot = try self.document.serializedData()
         var updatedDocument = self.document
         _ = try updatedDocument.renameSpeaker(from: oldLabel, to: resolvedName)
+        let embeddings = personalization.embeddings(for: jsonURL)
         try self.writer.save(updatedDocument)
+        undoEmbeddings = embeddings
+        var renamed = embeddings
+        if let value = renamed.removeValue(forKey: oldLabel), existingSpeaker == nil {
+            renamed[resolvedName] = value
+        }
+        personalization.stage(renamed, for: jsonURL)
+        previousMicrophoneLabel = microphoneLabel
+        if microphoneLabel == oldLabel { microphoneLabel = resolvedName }
+        NotificationCenter.default.post(name: .transcriptNoteDidChange, object: title)
 
         self.document = updatedDocument
         self.undoSnapshot = snapshot
@@ -77,6 +118,9 @@ final class SpeakerReviewStore: ObservableObject {
 
         let restoredDocument = try ManuscriptDocument(data: undoSnapshot)
         try self.writer.save(restoredDocument)
+        personalization.stage(undoEmbeddings, for: jsonURL)
+        microphoneLabel = previousMicrophoneLabel
+        NotificationCenter.default.post(name: .transcriptNoteDidChange, object: title)
         self.document = restoredDocument
         self.undoSnapshot = nil
         self.undoDescription = nil

@@ -541,6 +541,9 @@ final class TranscriptionPipeline: ObservableObject {
             )
         }
 
+        var embeddings: [String: [Float]] = [:]
+        let personalization = paths.appSupport == AppPaths.live.appSupport ? Personalization.shared : Personalization(paths: paths)
+        let collectVoices = personalization.enabled
         let filenameDisablesDiarization = url.deletingPathExtension()
             .lastPathComponent
             .localizedCaseInsensitiveContains("-nospeakers")
@@ -569,6 +572,7 @@ final class TranscriptionPipeline: ObservableObject {
                         )
                     }
                 }
+                if collectVoices { embeddings = diarization.embeddings }
                 result = AppTranscriptionResult(
                     segments: diarization.segments,
                     language: result.language,
@@ -590,8 +594,9 @@ final class TranscriptionPipeline: ObservableObject {
         }
         try Task.checkCancellation()
 
+        let vocabulary = Vocabulary(personalization.rules)
         result = AppTranscriptionResult(
-            segments: result.segments,
+            segments: result.segments.map(vocabulary.apply),
             language: result.language,
             languageConfidence: result.languageConfidence,
             audioDuration: result.audioDuration,
@@ -626,6 +631,7 @@ final class TranscriptionPipeline: ObservableObject {
             documentID: historyID, baseName: baseName,
             originalFilename: finalTranscript.originalFilename, paths: self.paths
         )
+        personalization.stage(embeddings, for: reference.jsonURL)
         let allowsWorkflow = (try? noteRepository.load(reference: reference).localOnly) == false
         if preservesSource {
             if allowsWorkflow { self.onFinalTranscript?(finalTranscript) }

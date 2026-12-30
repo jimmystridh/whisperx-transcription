@@ -7,6 +7,43 @@ import Testing
 @MainActor
 struct TranscriptReprocessingTests {
     @Test
+    func captureWithoutLiveDraftRetainsReportAndDiscardsOnlyAfterSuccess() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = AppPaths(projectRoot: root, appSupport: root.appendingPathComponent("support"),
+                             stateDirectory: root.appendingPathComponent("state"))
+        try paths.createRuntimeDirectories()
+        try FileManager.default.createDirectory(at: paths.whisperModels.appendingPathComponent(WhisperModel.small.rawValue),
+                                                withIntermediateDirectories: true)
+        let repo = TranscriptNoteRepository(paths: paths)
+        let ref = TranscriptNoteReference(documentID: "capture", baseName: "call", originalFilename: "call.m4a", paths: paths)
+        var report = CaptureReport(retention: .transcript)
+        report.bookmarks = [2.4]
+        try repo.update(ref) { $0.captureReport = report }
+        let audio = paths.incoming.appendingPathComponent(ref.originalFilename)
+        let mix = root.appendingPathComponent("mix")
+        try Data("test".utf8).write(to: mix)
+        try CaptureLink(reference: ref).publish(mix: mix, destination: audio)
+        #expect(FileManager.default.fileExists(atPath: audio.path))
+        let model = Personalization(paths: paths)
+        model.add(.init(heard: "svensk", replacement: "korrigerad"))
+        let pipeline = TranscriptionPipeline(modelManager: ModelManager(paths: paths), paths: paths,
+                                             engine: ReprocessingTranscriptionEngine())
+        pipeline.settings.modelName = WhisperModel.small.rawValue
+        pipeline.settings.enableDiarization = false
+        pipeline.settings.enableFastDraft = false
+        pipeline.settings.language = .english
+        pipeline.enqueue(audio)
+        try await Self.waitUntilReprocessingFinishes(pipeline)
+        let note = try repo.load(reference: ref)
+        #expect(note.discardedOriginal == true && note.captureReport == report)
+        #expect(!FileManager.default.fileExists(atPath: audio.path))
+        #expect(!FileManager.default.fileExists(atPath: audio.appendingPathExtension("capture").path))
+        #expect(try String(contentsOf: ref.textURL, encoding: .utf8).contains("Ny korrigerad text"))
+        #expect(TranscriptHistoryIndex.transcript(matchingBaseName: ref.baseName, paths: paths)?.id == "capture")
+    }
+
+    @Test
     func queuedLocalDiaryKeepsPresetAcrossCollisionsAndReprocessing() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

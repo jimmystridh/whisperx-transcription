@@ -8,6 +8,7 @@ struct UpcomingCalendarEvent: Identifiable, Equatable, Hashable, Sendable {
     let meetingURL: URL?
     let calendarColorHex: String?
     let attendanceStatus: CalendarAttendanceStatus
+    var accountName: String?
 
     init(
         id: String,
@@ -16,7 +17,8 @@ struct UpcomingCalendarEvent: Identifiable, Equatable, Hashable, Sendable {
         endDate: Date,
         meetingURL: URL?,
         calendarColorHex: String?,
-        attendanceStatus: CalendarAttendanceStatus = .unknown
+        attendanceStatus: CalendarAttendanceStatus = .unknown,
+        accountName: String? = nil
     ) {
         self.id = id
         self.title = title
@@ -25,6 +27,7 @@ struct UpcomingCalendarEvent: Identifiable, Equatable, Hashable, Sendable {
         self.meetingURL = meetingURL
         self.calendarColorHex = calendarColorHex
         self.attendanceStatus = attendanceStatus
+        self.accountName = accountName
     }
 
     var occurrenceKey: String {

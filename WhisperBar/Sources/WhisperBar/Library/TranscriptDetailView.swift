@@ -507,7 +507,7 @@ struct TranscriptDetailView: View {
                                 isEditing: self.editingSegmentID == segment.id,
                                 editingText: self.$editingText,
                                 onBeginEditing: { self.beginEditing(segment) },
-                                onCommit: { self.commitEdit(segment) },
+                                onCommit: { remember in self.commitEdit(segment, remember: remember) },
                                 onCancel: { self.cancelEdit() }
                             )
                             .id(segment.id)
@@ -720,9 +720,13 @@ struct TranscriptDetailView: View {
         self.editingText = segment.text
     }
 
-    private func commitEdit(_ segment: EditableTranscriptSegment) {
+    private func commitEdit(_ segment: EditableTranscriptSegment, remember: Bool) {
         do {
             try self.store.updateSegment(id: segment.id, text: self.editingText)
+            if remember, let rule = VocabularyRule.difference(segment.text, editingText) {
+                Personalization.shared.add(rule)
+                errorMessage = Personalization.shared.failure
+            }
             self.cancelEdit()
         } catch {
             self.errorMessage = error.localizedDescription
@@ -760,10 +764,11 @@ private struct TranscriptSegmentRow: View {
     let isEditing: Bool
     @Binding var editingText: String
     let onBeginEditing: () -> Void
-    let onCommit: () -> Void
+    let onCommit: (Bool) -> Void
     let onCancel: () -> Void
 
     @State private var isHovered = false
+    @State private var remember = false
 
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
@@ -841,6 +846,10 @@ private struct TranscriptSegmentRow: View {
                         .fill(Color(nsColor: .windowBackgroundColor))
                 )
 
+            if let rule = VocabularyRule.difference(segment.text, editingText) {
+                Toggle("Remember for all recordings: \(rule.heard) → \(rule.replacement)", isOn: $remember)
+                    .font(.caption).onDisappear { remember = false }
+            }
             HStack(spacing: 8) {
                 Text("Saves to TXT, SRT, VTT, and TSV too")
                     .font(.caption2)
@@ -848,7 +857,7 @@ private struct TranscriptSegmentRow: View {
                 Spacer()
                 Button("Cancel", action: self.onCancel)
                     .keyboardShortcut(.cancelAction)
-                Button("Save", action: self.onCommit)
+                Button("Save") { self.onCommit(remember) }
                     .keyboardShortcut(.return, modifiers: [.command])
                     .buttonStyle(.borderedProminent)
                     .disabled(
