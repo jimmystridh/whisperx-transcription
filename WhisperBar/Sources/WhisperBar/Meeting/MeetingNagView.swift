@@ -81,6 +81,11 @@ struct MeetingNagView: View {
                 .keyboardShortcut(.defaultAction)
             }
 
+            Button("Review previous meeting & open actions") {
+                self.onDismiss()
+                TranscriptLibraryWindowManager.shared.openWorkspace(.meetings, prep: event)
+            }.buttonStyle(.borderless)
+
             Button {
                 self.onDismiss()
             } label: {

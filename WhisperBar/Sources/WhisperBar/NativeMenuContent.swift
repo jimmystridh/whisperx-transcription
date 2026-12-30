@@ -111,268 +111,17 @@ struct NativeMenuContent: View {
 
             Divider()
 
-            EngineStatusSection(store: self.store)
-
-            Divider()
-
-            Button {
-                TranscriptLibraryWindowManager.shared.open()
-            } label: {
-                Label("Transcript Library", systemImage: "books.vertical")
+            if store.pipeline.isProcessing {
+                Button("Cancel Current Transcription") { store.cancelCurrent() }.buttonStyle(.plain)
             }
-            .buttonStyle(.plain)
+            Button {
+                TranscriptLibraryWindowManager.shared.openWorkspace()
+            } label: {
+                Label("Open WhisperBar", systemImage: "sidebar.left")
+            }
             .keyboardShortcut("l", modifiers: [.command])
-
-            if let latest = self.historyStore.transcripts.first, latest.success {
-                if latest.speakerCount > 0 {
-                    Button {
-                        SpeakerReviewWindowManager.shared.open(transcript: latest)
-                    } label: {
-                        Label("Review Speakers in Latest Transcript", systemImage: "person.wave.2")
-                    }
-                    .buttonStyle(.plain)
-                    .keyboardShortcut("r", modifiers: [.command])
-                }
-
-                Button {
-                    self.openLatestTranscript()
-                } label: {
-                    Label(
-                        latest.isDraft ? "Open Latest Live Note" : "Open Latest Meeting Note",
-                        systemImage: "note.text"
-                    )
-                }
-                .buttonStyle(.plain)
-                .keyboardShortcut("o", modifiers: [.command])
-            }
-
-            Button {
-                SpeakerReviewWindowManager.shared.chooseManuscript()
-            } label: {
-                Label("Review a Transcript…", systemImage: "person.text.rectangle")
-            }
-            .buttonStyle(.plain)
-            .keyboardShortcut("r", modifiers: [.command, .shift])
-
-            Button {
-                NSWorkspace.shared.open(self.historyStore.transcriptsFolder)
-            } label: {
-                Label("Open Transcripts Folder", systemImage: "folder")
-            }
-            .buttonStyle(.plain)
-            .keyboardShortcut("t", modifiers: [.command, .shift])
-
-            Button {
-                NSWorkspace.shared.open(self.historyStore.incomingFolder)
-            } label: {
-                Label("Open Incoming Folder", systemImage: "tray.and.arrow.down")
-            }
-            .buttonStyle(.plain)
-            .keyboardShortcut("i", modifiers: [.command, .shift])
-
-            Divider()
-
-            Menu("Settings") {
-                Toggle("Notifications", isOn: self.$settings.notificationsEnabled)
-                Toggle("Show Progress in Icon", isOn: self.$settings.showProgressInIcon)
-                Toggle("Launch at Login", isOn: self.$settings.launchAtLogin)
-                Toggle("Automatically Record Meetings", isOn: Binding(
-                    get: { self.store.automaticMeetingRecordingEnabled },
-                    set: { self.store.setAutomaticMeetingRecordingEnabled($0) }
-                ))
-                Toggle("Full-Screen Meeting Alerts", isOn: self.$settings.meetingNagEnabled)
-
-                if self.settings.meetingNagEnabled {
-                    Menu("Alert Before Meeting") {
-                        ForEach([0, 1, 2, 3, 5, 10], id: \.self) { minutes in
-                            Button {
-                                self.settings.meetingNagLeadMinutes = minutes
-                            } label: {
-                                HStack {
-                                    Text(
-                                        minutes == 0
-                                            ? "When the event starts"
-                                            : "^[\(minutes) minute](inflect: true) before"
-                                    )
-                                    if self.settings.meetingNagLeadMinutes == minutes {
-                                        Image(systemName: "checkmark")
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                CalendarSettingsMenu(
-                    store: self.store,
-                    service: self.store.calendarService
-                )
-
-                Divider()
-
-                Toggle("Speaker Diarization", isOn: Binding(
-                    get: { self.store.pipeline.settings.enableDiarization },
-                    set: { self.store.pipeline.settings.enableDiarization = $0 }
-                ))
-                Toggle("Fast Draft Before Final", isOn: Binding(
-                    get: { self.store.pipeline.settings.enableFastDraft },
-                    set: { self.store.pipeline.settings.enableFastDraft = $0 }
-                ))
-                Toggle("Automatic Meeting Notes", isOn: Binding(
-                    get: { self.store.pipeline.settings.enableAutomaticMeetingNotes },
-                    set: { self.store.pipeline.settings.enableAutomaticMeetingNotes = $0 }
-                ))
-                Menu("Recording Workflow") {
-                    Button("Recording Presets…") { self.store.editPresets() }
-                    Toggle("Automatic Luna Titles & Classification", isOn: Binding(
-                        get: { self.store.pipeline.settings.enableAutomaticRecordingClassification },
-                        set: { self.store.pipeline.settings.enableAutomaticRecordingClassification = $0 }
-                    ))
-                    Text("Sends new final transcripts to the configured Codex provider and applies matching rules.")
-                    Divider()
-                    Button("Edit Recording Rules…") {
-                        self.store.openRecordingRules()
-                    }
-                    Button("Edit Rules JSON…") { store.openRecordingRulesJSON() }
-                }
-
-                if self.store.pipeline.settings.enableFastDraft {
-                    Menu("Fast Draft Model") {
-                        ForEach([WhisperModel.tiny, .base, .small], id: \.self) { model in
-                            Button {
-                                self.store.pipeline.settings.draftModelName = model.rawValue
-                            } label: {
-                                HStack {
-                                    Text(model.displayName)
-                                    if self.store.pipeline.settings.draftModelName == model.rawValue {
-                                        Image(systemName: "checkmark")
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                Menu("Language") {
-                    ForEach(TranscriptionLanguage.allCases, id: \.self) { language in
-                        Button {
-                            self.store.pipeline.settings.language = language
-                        } label: {
-                            HStack {
-                                Text(language.displayName)
-                                if self.store.pipeline.settings.language == language {
-                                    Image(systemName: "checkmark")
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if self.store.pipeline.settings.enableDiarization {
-                    Menu("Speaker Count") {
-                        Button {
-                            self.store.pipeline.settings.numberOfSpeakers = nil
-                        } label: {
-                            HStack {
-                                Text("Automatic")
-                                if self.store.pipeline.settings.numberOfSpeakers == nil {
-                                    Image(systemName: "checkmark")
-                                }
-                            }
-                        }
-
-                        ForEach(1 ... 8, id: \.self) { count in
-                            Button {
-                                self.store.pipeline.settings.numberOfSpeakers = count
-                            } label: {
-                                HStack {
-                                    Text("\(count)")
-                                    if self.store.pipeline.settings.numberOfSpeakers == count {
-                                        Image(systemName: "checkmark")
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                Menu("Output Formats") {
-                    ForEach(OutputFormat.allCases, id: \.self) { format in
-                        Toggle(
-                            format == .txt || format == .json
-                                ? "\(format.displayName) (Meeting Notes)"
-                                : format.displayName,
-                            isOn: Binding(
-                            get: {
-                                format == .txt || format == .json
-                                    || self.store.pipeline.settings.outputFormats.contains(format)
-                            },
-                            set: { enabled in
-                                guard format != .txt, format != .json else { return }
-                                if enabled {
-                                    self.store.pipeline.settings.outputFormats.insert(format)
-                                } else if self.store.pipeline.settings.outputFormats.count > 1 {
-                                    self.store.pipeline.settings.outputFormats.remove(format)
-                                }
-                            }
-                        ))
-                        .disabled(format == .txt || format == .json)
-                    }
-                }
-
-                Menu("Final Whisper Model") {
-                    Button {
-                        self.store.pipeline.settings.automaticModelSelection = true
-                    } label: {
-                        HStack {
-                            Text("Automatic (KB-Whisper Small for Swedish)")
-                            if self.store.pipeline.settings.automaticModelSelection {
-                                Image(systemName: "checkmark")
-                            }
-                        }
-                    }
-
-                    Divider()
-
-                    ForEach(WhisperModel.allCases, id: \.self) { model in
-                        Button {
-                            self.store.pipeline.settings.modelName = model.rawValue
-                        } label: {
-                            HStack {
-                                Text(model.displayName)
-                                if !self.store.pipeline.settings.automaticModelSelection,
-                                   self.store.pipeline.settings.modelName == model.rawValue
-                                {
-                                    Image(systemName: "checkmark")
-                                }
-                            }
-                        }
-                    }
-                }
-
-                Menu("Compute Device") {
-                    ForEach(ComputeDevice.allCases, id: \.self) { device in
-                        Button {
-                            self.store.pipeline.settings.computeDevice = device
-                        } label: {
-                            HStack {
-                                Text(device.displayName)
-                                if self.store.pipeline.settings.computeDevice == device {
-                                    Image(systemName: "checkmark")
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if self.settings.debugMenuEnabled {
-                    Divider()
-                    Button("Reload History") {
-                        Task { await self.historyStore.refresh() }
-                    }
-                }
-            }
-            .buttonStyle(.plain)
+            Button("Settings…") { TranscriptLibraryWindowManager.shared.openWorkspace(.settings) }
+                .keyboardShortcut(",", modifiers: [.command])
 
             Button("Quit WhisperBar") {
                 NSApp.terminate(nil)
@@ -392,11 +141,6 @@ struct NativeMenuContent: View {
         }
     }
 
-    private func openLatestTranscript() {
-        guard let latest = self.historyStore.transcripts.first,
-              latest.success else { return }
-        TranscriptLibraryWindowManager.shared.open(selecting: latest)
-    }
 }
 
 @MainActor
@@ -659,7 +403,7 @@ struct MeetingRecordingSection: View {
 }
 
 @MainActor
-private struct CalendarSettingsMenu: View {
+struct CalendarSettingsMenu: View {
     @ObservedObject var store: NativeTranscriptionStore
     @ObservedObject var service: MeetingCalendarService
 
@@ -1044,7 +788,7 @@ struct MeetingMicrophoneStatus: View {
                 .font(.caption)
                 .foregroundStyle(.orange)
         } else if let microphone = self.recorder.recordingMicrophone {
-            Label("Microphone: \(microphone.name) (from Google Meet)", systemImage: "mic.fill")
+            Label("Microphone: \(microphone.name)", systemImage: "mic.fill")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)

@@ -12,6 +12,7 @@ struct WhisperBarApp: App {
 
     init() {
         let settings = SettingsStore()
+        TranscriptLibraryWindowManager.shared.settings = settings
         _settings = StateObject(wrappedValue: settings)
         _nativeStore = StateObject(wrappedValue: NativeTranscriptionStore.shared)
         _historyStore = StateObject(wrappedValue: HistoryStore())

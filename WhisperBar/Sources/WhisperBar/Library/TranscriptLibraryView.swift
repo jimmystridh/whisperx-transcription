@@ -4,9 +4,14 @@ import SwiftUI
 @MainActor
 final class TranscriptLibrarySelection: ObservableObject {
     @Published var selectedID: String?
+    @Published var section = WorkspaceSection.inbox
+    @Published var prep: UpcomingCalendarEvent?
+    @Published var source: TranscriptSource?
     @Published private(set) var focusRequests = 0
 
-    func focus(transcriptID: String) {
+    func focus(transcriptID: String, at time: Double? = nil) {
+        section = .library
+        source = time.map { TranscriptSource(transcriptID: transcriptID, seconds: $0) }
         self.selectedID = transcriptID
         self.focusRequests += 1
     }
@@ -29,7 +34,7 @@ struct TranscriptLibraryView: View {
 
     private var filteredTranscripts: [Transcript] {
         TranscriptLibraryOrganizer.apply(
-            self.historyStore.transcripts,
+            self.scopedTranscripts,
             query: self.searchQuery,
             filter: self.filter, privacy: privacy, kind: kind, language: language,
             since: days == 0 ? nil : Calendar.current.date(byAdding: .day, value: -days, to: .now)
@@ -38,7 +43,15 @@ struct TranscriptLibraryView: View {
 
     private var selectedTranscript: Transcript? {
         guard let selectedID = self.selection.selectedID else { return nil }
-        return self.historyStore.transcripts.first { $0.id == selectedID }
+        return scopedTranscripts.first { $0.id == selectedID }
+    }
+
+    private var scopedTranscripts: [Transcript] {
+        switch selection.section {
+        case .diary: historyStore.transcripts.filter { $0.recordingClassification?.kind == .diary }
+        case .inbox: historyStore.transcripts.filter { $0.reviewReason != nil }
+        default: historyStore.transcripts
+        }
     }
 
     var body: some View {
@@ -49,6 +62,7 @@ struct TranscriptLibraryView: View {
             if let transcript = self.selectedTranscript {
                 TranscriptDetailView(
                     transcript: transcript,
+                    source: selection.source?.transcriptID == transcript.id ? selection.source : nil,
                     onReprocess: { self.transcriptToReprocess = $0 }
                 )
                 .id(self.detailIdentity(for: transcript))
@@ -60,23 +74,29 @@ struct TranscriptLibraryView: View {
                 )
             }
         }
-        .frame(minWidth: 980, minHeight: 620)
+        .frame(minWidth: 920, minHeight: 620)
         .background(
             Button("") { self.isSearchFocused = true }
                 .keyboardShortcut("f", modifiers: [.command])
                 .hidden()
         )
-        .onAppear {
-            if self.selection.selectedID == nil {
+        .onChange(of: selection.section, initial: true) {
+            if selectedTranscript == nil, !scopedTranscripts.isEmpty,
+               selection.section != .library || selection.selectedID == nil {
                 self.selection.selectedID = self.filteredTranscripts.first?.id
             }
+        }
+        .onChange(of: selection.selectedID) {
+            if selection.source?.transcriptID != selection.selectedID { selection.source = nil }
         }
         .onChange(of: self.selection.focusRequests) {
             self.searchQuery = ""
             resetFilters()
         }
-        .onChange(of: historyStore.transcripts.first?.id) {
-            if selection.selectedID == nil { selection.selectedID = filteredTranscripts.first?.id }
+        .onChange(of: scopedTranscripts.map(\.id)) {
+            if selectedTranscript == nil, selection.section != .library || selection.selectedID == nil {
+                selection.selectedID = filteredTranscripts.first?.id
+            }
         }
         .sheet(item: self.$transcriptToReprocess) { transcript in
             TranscriptReprocessingView(
@@ -144,7 +164,11 @@ struct TranscriptLibraryView: View {
 
             Divider()
 
-            if self.historyStore.transcripts.isEmpty {
+            if scopedTranscripts.isEmpty && selection.section == .inbox {
+                ContentUnavailableView("Inbox Clear", systemImage: "checkmark.circle",
+                                       description: Text("No recordings need attention."))
+                    .frame(maxHeight: .infinity)
+            } else if scopedTranscripts.isEmpty {
                 ContentUnavailableView(
                     "No Transcripts Yet",
                     systemImage: "waveform",
@@ -159,7 +183,12 @@ struct TranscriptLibraryView: View {
                     ForEach(TranscriptLibraryOrganizer.sections(from: filtered)) { section in
                         Section(section.title) {
                             ForEach(section.transcripts) { transcript in
-                                TranscriptLibraryRow(transcript: transcript)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    TranscriptLibraryRow(transcript: transcript)
+                                    if selection.section == .inbox, let reason = transcript.reviewReason {
+                                        Text(reason).foregroundStyle(.orange).font(.caption).lineLimit(2)
+                                    }
+                                }
                                     .tag(transcript.id)
                                     .contextMenu {
                                         self.contextMenu(for: transcript)

@@ -15,6 +15,8 @@ struct TranscriptDetailView: View {
     @StateObject private var player = RecordingPlayer()
     @State private var jump: Int?
     @State private var jumpRevision = 0
+    private let source: TranscriptSource?
+    private let report: CaptureReport?
     let onReprocess: (Transcript) -> Void
     @State private var searchQuery = ""
     @State private var editingSegmentID: Int?
@@ -32,8 +34,11 @@ struct TranscriptDetailView: View {
 
     init(
         transcript: Transcript,
+        source: TranscriptSource? = nil,
         onReprocess: @escaping (Transcript) -> Void
     ) {
+        self.source = source
+        self.report = transcript.note?.captureReport
         _store = StateObject(wrappedValue: TranscriptDetailStore(transcript: transcript))
         self.onReprocess = onReprocess
         _isNotesVisible = State(initialValue: transcript.hasMeetingNotes)
@@ -53,6 +58,9 @@ struct TranscriptDetailView: View {
     var body: some View {
         VStack(spacing: 0) {
             self.header
+            if let report {
+                CaptureReportBar(report: report, reference: store.reference, seek: seek)
+            }
             if let url = store.audioURL, !store.isDraft { PlaybackBar(player: player, url: url) }
             Divider()
             HSplitView {
@@ -517,6 +525,12 @@ struct TranscriptDetailView: View {
                     .padding(.bottom, 20)
                 }
                 .onChange(of: jumpRevision) { if let jump { reader.scrollTo(jump, anchor: .center) } }
+                .task(id: source) {
+                    if let source {
+                        await Task.yield()
+                        seek(source.seconds)
+                    }
+                }
                 }
             }
         }
@@ -714,6 +728,13 @@ struct TranscriptDetailView: View {
     }
 
     // MARK: Actions
+
+    private func seek(_ seconds: Double) {
+        searchQuery = ""
+        jump = (store.segments.last { $0.start <= seconds } ?? store.segments.first)?.id
+        jumpRevision += 1
+        player.seek(seconds)
+    }
 
     private func beginEditing(_ segment: EditableTranscriptSegment) {
         self.editingSegmentID = segment.id
