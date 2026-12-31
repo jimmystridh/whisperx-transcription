@@ -71,6 +71,7 @@ struct TranscriptNoteDocument: Codable, Equatable, Sendable {
     var captureReport: CaptureReport?
     var reviewedCapture: Bool?
     var structuredNotes: GeneratedMeetingNotes?
+    var generatedWorkflowName: String?
     var completedActions: Set<String>?
     let createdAt: Date
     var updatedAt: Date
@@ -271,11 +272,13 @@ struct TranscriptNoteRepository: Sendable {
         language: MeetingNotesLanguage,
         sourceFingerprint: String,
         structured: GeneratedMeetingNotes? = nil,
+        workflowName: String? = nil,
         now: Date = Date()
     ) throws -> TranscriptNoteDocument {
         var document = try self.load(reference: reference)
         document.generatedNotes = MeetingNotesMarkdown.standalone(markdown)
         document.structuredNotes = structured
+        document.generatedWorkflowName = workflowName
         document.generatedNotesLanguage = language
         document.generatedAt = now
         document.generatedFromTranscriptFingerprint = sourceFingerprint

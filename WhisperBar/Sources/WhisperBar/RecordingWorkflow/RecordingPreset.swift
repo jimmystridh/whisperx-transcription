@@ -10,6 +10,7 @@ struct RecordingPreset: Codable, Equatable, Identifiable, Sendable {
     var kind = RecordingKind.diary
     var localOnly = true
     var applyRules = false
+    var workflowID: String?
 
     static let diary = RecordingPreset(name: "Private Diary")
     static let meeting = RecordingPreset(

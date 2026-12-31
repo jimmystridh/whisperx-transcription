@@ -10,6 +10,7 @@ final class TranscriptDetailStore: ObservableObject {
     @Published private(set) var generatedMeetingNotes: String
     @Published private(set) var generatedMeetingNotesLanguage: MeetingNotesLanguage?
     @Published private(set) var generatedMeetingNotesAt: Date?
+    @Published private(set) var generatedWorkflowName: String?
     @Published private(set) var calendarContext: CalendarMeetingContext?
     @Published private(set) var latestGoogleDocsExport: GoogleDocsExportRecord?
     @Published private(set) var isGeneratingMeetingNotes = false
@@ -107,6 +108,7 @@ final class TranscriptDetailStore: ObservableObject {
         self.generatedFingerprint = note.generatedFromTranscriptFingerprint
         self.generatedMeetingNotesLanguage = note.generatedNotesLanguage
         self.generatedMeetingNotesAt = note.generatedAt
+        self.generatedWorkflowName = note.generatedWorkflowName
         self.calendarContext = note.calendarContext
         self.latestGoogleDocsExport = note.googleDocsExports?.last
         self.isGeneratingMeetingNotes = meetingNotesManager.isGenerating(
@@ -318,7 +320,7 @@ final class TranscriptDetailStore: ObservableObject {
         }
     }
 
-    func generateMeetingNotes(language: MeetingNotesLanguage) {
+    func generateMeetingNotes(language: MeetingNotesLanguage, workflowID: String? = nil) {
         guard self.canGenerateMeetingNotes else {
             self.meetingNotesGenerationError = (
                 self.isDraft
@@ -333,7 +335,8 @@ final class TranscriptDetailStore: ObservableObject {
         let reference = self.reference
         self.meetingNotesManager.generate(
             reference: reference,
-            language: language
+            language: language,
+            workflowID: workflowID
         ) { [weak self] outcome in
             guard let self else { return }
             switch outcome {
@@ -432,6 +435,7 @@ final class TranscriptDetailStore: ObservableObject {
     }
 
     private func applyGeneratedNotes(from note: TranscriptNoteDocument) {
+        self.generatedWorkflowName = note.generatedWorkflowName
         generatedFingerprint = note.generatedFromTranscriptFingerprint
         self.generatedMeetingNotes = note.generatedNotes ?? ""
         self.generatedMeetingNotesLanguage = note.generatedNotesLanguage

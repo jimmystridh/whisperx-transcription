@@ -217,6 +217,18 @@ struct MeetingNotesGenerationTests {
         #expect(!markdown.contains("\n## Summary\n"))
         #expect(markdown.contains("## My notes"))
         #expect(markdown.contains("My private follow-up"))
+
+        var workflows = NoteWorkflows()
+        let short = NoteWorkflow(name: "Quick recap", instructions: "Focus on delivery.",
+                                 template: "# {{title}}\n\n{{summary}}")
+        workflows.workflows.append(short)
+        try workflows.save(paths: paths)
+        let recap = try await service.generate(reference: reference, language: .english, workflowID: short.id)
+        #expect(recap.generatedWorkflowName == "Quick recap")
+        #expect(recap.generatedNotes?.hasPrefix("# Release planning") == true)
+        #expect(recap.generatedNotes?.contains("## Decisions") == false)
+        #expect(recap.structuredNotes?.decisions.first?.decision == "Ship on Friday")
+        #expect(await generator.receivedWorkflow() == short)
     }
 
     @MainActor
@@ -357,6 +369,7 @@ struct MeetingNotesGenerationTests {
 }
 
 private actor RecordingMeetingNotesGenerator: MeetingNotesGenerating {
+    private var workflow: NoteWorkflow?
     private let delay: Duration
     private var language: MeetingNotesLanguage?
     private var title: String?
@@ -375,6 +388,7 @@ private actor RecordingMeetingNotesGenerator: MeetingNotesGenerating {
         }
         self.language = language
         self.title = source.title
+        self.workflow = source.workflow
         self.count += 1
         return GeneratedMeetingNotes(
             summary: "The team agreed to ship on Friday.",
@@ -393,5 +407,6 @@ private actor RecordingMeetingNotesGenerator: MeetingNotesGenerating {
 
     func requestedLanguage() -> MeetingNotesLanguage? { self.language }
     func receivedTitle() -> String? { self.title }
+    func receivedWorkflow() -> NoteWorkflow? { self.workflow }
     func requestCount() -> Int { self.count }
 }

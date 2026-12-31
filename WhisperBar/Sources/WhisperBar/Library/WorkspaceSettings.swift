@@ -6,9 +6,16 @@ struct WorkspaceSettings: View {
     @ObservedObject var store: NativeTranscriptionStore
     @ObservedObject var pipeline: TranscriptionPipeline
     @AppStorage("capture.showPanel") private var showPanel = true
+    @State private var editingWorkflows = false
 
     var body: some View {
         Form {
+            Section("AI workflows") {
+                Button("Edit Prompts & Markdown Templates…") { editingWorkflows = true }
+                    .sheet(isPresented: $editingWorkflows) { NoteWorkflowEditor() }
+                Text("Choose defaults for meetings, diary entries and other recordings, or set a workflow on a recording preset.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             Section("Recording") {
                 Toggle("Show floating recording controls", isOn: $showPanel)
                 ForEach(RecordingKind.allCases) { kind in

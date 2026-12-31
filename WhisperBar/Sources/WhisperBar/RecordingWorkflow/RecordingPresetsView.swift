@@ -145,6 +145,13 @@ struct RecordingPresetsView: View {
                 ForEach(RecordingKind.allCases) { Text($0.displayName).tag($0) }
             }
             Toggle("Local only", isOn: preset.localOnly)
+            Picker("Notes workflow", selection: preset.workflowID) {
+                Text("Type default").tag(nil as String?)
+                ForEach((try? NoteWorkflows.load().workflows) ?? []) { Text($0.name).tag(Optional($0.id)) }
+            }.disabled(preset.wrappedValue.localOnly)
+            if !preset.wrappedValue.localOnly && preset.wrappedValue.workflowID != nil {
+                Text("With Automatic Meeting Notes on, this preset sends the transcript to Codex for notes.").font(.caption)
+            }
             Toggle("Apply matching rules automatically", isOn: preset.applyRules)
                 .disabled(preset.wrappedValue.localOnly || preset.wrappedValue.privacy == .uncertain)
             Text(preset.wrappedValue.localOnly

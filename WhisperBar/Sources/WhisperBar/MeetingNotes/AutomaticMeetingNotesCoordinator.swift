@@ -64,8 +64,8 @@ final class AutomaticMeetingNotesCoordinator {
 
     private func needsGeneration(reference: TranscriptNoteReference) -> Bool {
         let repository = TranscriptNoteRepository(paths: self.paths)
-        guard let note = try? repository.load(reference: reference), !note.localOnly,
-              note.recordingPreset == nil || note.recordingClassification?.kind == .meeting else { return false }
+        guard let note = try? repository.load(reference: reference),
+              let workflows = try? NoteWorkflows.load(paths: paths), workflows.allowsAutomatic(note) else { return false }
         guard let generatedFingerprint = note.generatedFromTranscriptFingerprint
         else {
             return true

@@ -60,7 +60,8 @@ final class RecordingWorkflowCoordinator {
                 failures.append(error.localizedDescription)
             }
         }
-        if automaticallyGenerateNotes, note.recordingClassification?.kind == .meeting {
+        if automaticallyGenerateNotes, note.recordingClassification != nil,
+           try NoteWorkflows.load(paths: repository.paths).allowsAutomatic(note) {
             do {
                 try await self.ensureNotes(reference: reference, language: language)
             } catch is CancellationError {

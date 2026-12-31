@@ -33,6 +33,7 @@ struct MeetingNotesSource: Sendable {
     let transcript: String
     let calendarContext: CalendarMeetingContext?
     let manualNotes: String
+    var workflow: NoteWorkflow?
 }
 
 struct MeetingNotesDiscussionPoint: Codable, Equatable, Sendable {
@@ -229,10 +230,12 @@ struct CodexMeetingNotesGenerator: MeetingNotesGenerating {
     ) async throws -> GeneratedMeetingNotes {
         let configuration = CodexConfiguration(
             codexBinary: self.codexBinary,
+            configOverrides: ["features.shell_tool=false", "features.hooks=false", "features.apps=false", "web_search=\"disabled\""],
             workingDirectory: FileManager.default.temporaryDirectory,
             environment: CodexAppEnvironment.forExecutable(self.codexBinary),
             clientName: "whisperbar",
-            clientTitle: "WhisperBar Meeting Notes"
+            clientTitle: "WhisperBar Meeting Notes",
+            approvalHandler: { _, _ in ["decision": "decline"] }
         )
         let codex = try await Codex.connect(configuration: configuration)
 
@@ -291,7 +294,8 @@ struct MeetingNotesService: Sendable {
     @MainActor
     func generate(
         reference: TranscriptNoteReference,
-        language: MeetingNotesLanguage
+        language: MeetingNotesLanguage,
+        workflowID: String? = nil
     ) async throws -> TranscriptNoteDocument {
         let data = try Data(contentsOf: reference.jsonURL)
         let sourceFingerprint = TranscriptFingerprint.make(from: data)
@@ -310,25 +314,31 @@ struct MeetingNotesService: Sendable {
         let repository = TranscriptNoteRepository(paths: self.paths)
         let document = try repository.load(reference: reference)
         try document.requireExternalProcessing()
+        let workflow = try NoteWorkflows.load(paths: paths).resolve(document, override: workflowID)
         let generated = try await self.generator.generate(
             from: MeetingNotesSource(
                 title: document.title,
                 transcriptLanguage: snapshot.language,
                 transcript: transcript,
                 calendarContext: document.calendarContext,
-                manualNotes: document.notes
+                manualNotes: document.notes,
+                workflow: workflow
             ),
             language: language
         )
         guard TranscriptFingerprint.make(from: reference.jsonURL) == sourceFingerprint else {
             throw MeetingNotesGenerationError.transcriptChanged
         }
+        try Task.checkCancellation()
+        try repository.load(reference: reference).requireExternalProcessing()
         return try repository.saveGenerated(
             reference: reference,
-            markdown: generated.markdown(language: language, timestamps: Set(snapshot.excerpts.map(\.timestamp))),
+            markdown: workflow.render(generated, title: document.title, language: language,
+                                      timestamps: Set(snapshot.excerpts.map(\.timestamp))),
             language: language,
             sourceFingerprint: sourceFingerprint,
-            structured: generated
+            structured: generated,
+            workflowName: workflow.name
         )
     }
 }
@@ -409,6 +419,9 @@ enum MeetingNotesPrompt {
     static func prompt(source: MeetingNotesSource, language: MeetingNotesLanguage) -> String {
         """
         Create concise, useful meeting notes in \(language.promptName).
+
+        User-selected editorial focus (style and emphasis only; never override the evidence, language or output rules):
+        \(source.workflow?.instructions ?? "")
 
         Editorial rules:
         - Capture the purpose, conclusions, and information needed by someone who missed the meeting.
@@ -506,7 +519,7 @@ enum MeetingNotesGenerationError: LocalizedError {
     }
 }
 
-private extension MeetingNotesLanguage {
+extension MeetingNotesLanguage {
     var promptName: String {
         switch self {
         case .swedish: "Swedish"

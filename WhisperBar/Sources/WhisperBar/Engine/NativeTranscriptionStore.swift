@@ -89,7 +89,7 @@ final class NativeTranscriptionStore: ObservableObject {
             if self.pipeline.settings.enableAutomaticRecordingClassification {
                 guard let reference = Self.noteReference(for: transcript),
                       TranscriptNoteRepository(paths: self.paths).loadIfExists(baseName: reference.baseName)?
-                          .recordingClassification?.kind == .meeting else { return }
+                          .recordingClassification != nil else { return }
             }
             self.automaticMeetingNotesCoordinator.generateIfNeeded(for: transcript)
         }

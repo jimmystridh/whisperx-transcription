@@ -417,6 +417,17 @@ struct TranscriptDetailView: View {
                         self.generateMeetingNotes(language: language)
                     }
                 }
+                Divider()
+                ForEach((try? NoteWorkflows.load().workflows) ?? []) { workflow in
+                    Menu(workflow.name) {
+                        ForEach(MeetingNotesLanguage.allCases) { language in
+                            Button("Generate in \(language.displayName)") {
+                                isNotesVisible = true
+                                store.generateMeetingNotes(language: language, workflowID: workflow.id)
+                            }
+                        }
+                    }
+                }
             } label: {
                 if self.store.isGeneratingMeetingNotes {
                     HStack(spacing: 5) {
@@ -614,8 +625,8 @@ struct TranscriptDetailView: View {
     private var notesPane: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Label("Generated Meeting Notes", systemImage: "sparkles")
-                    .font(.headline)
+                Label(store.generatedWorkflowName.map { "\($0) Notes" } ?? "Generated Notes", systemImage: "sparkles")
+                    .font(.headline).lineLimit(1)
                 Spacer()
                 if let language = self.store.generatedMeetingNotesLanguage {
                     Text(language.localizedDisplayName)

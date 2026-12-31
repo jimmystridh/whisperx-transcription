@@ -32,6 +32,7 @@ final class MeetingNotesGenerationManager {
     func generate(
         reference: TranscriptNoteReference,
         language: MeetingNotesLanguage,
+        workflowID: String? = nil,
         completion: ((MeetingNotesGenerationOutcome) -> Void)? = nil
     ) {
         let key = reference.baseName
@@ -49,7 +50,8 @@ final class MeetingNotesGenerationManager {
             do {
                 let document = try await service.generate(
                     reference: reference,
-                    language: language
+                    language: language,
+                    workflowID: workflowID
                 )
                 outcome = .success(document)
             } catch is CancellationError {
