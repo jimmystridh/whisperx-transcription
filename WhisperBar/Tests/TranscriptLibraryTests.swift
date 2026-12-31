@@ -7,6 +7,192 @@ import Testing
 @MainActor
 struct TranscriptLibraryTests {
     @Test
+    func obsidianLinksPagesAndPreservesEditsAcrossUpdates() async throws {
+        let (root, paths) = try Self.temporaryPaths()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fm = FileManager.default
+        let vault = root.appendingPathComponent("work-vault").resolvingSymlinksInPath()
+        try fm.createDirectory(at: vault.appendingPathComponent(".obsidian"), withIntermediateDirectories: true)
+        let settings = VaultSettings(work: .init(url: vault, automatic: true))
+        let publisher = ObsidianPublisher(paths: paths)
+        let repo = TranscriptNoteRepository(paths: paths)
+        for name in ["alpha", "beta"] {
+            let item = try Self.writeTranscriptFixture(paths: paths, baseName: name)
+            let ref = TranscriptNoteReference(documentID: item.id, baseName: name, originalFilename: item.originalFilename, paths: paths)
+            try repo.update(ref) {
+                $0.recordingClassification = .init(title: name, privacy: .work, kind: .meeting)
+                $0.calendarContext = Self.calendarContext()
+                $0.notes = "Keep \(name)"
+                $0.generatedNotes = "## Decisions\n\n- Ship \(name)"
+            }
+            _ = try await publisher.publish(name, settings: settings, manual: false)
+        }
+        let directory = vault.appendingPathComponent("WhisperBar")
+        func first(_ folder: String) throws -> URL {
+            try #require(fm.contentsOfDirectory(at: directory.appendingPathComponent(folder),
+                                                 includingPropertiesForKeys: nil).first)
+        }
+        func read(_ url: URL) throws -> String { try String(contentsOf: url, encoding: .utf8) }
+        let daily = try first("Daily"), person = try first("People"), decisions = try first("Decisions")
+        #expect(try read(daily).contains("[[WhisperBar/Recordings/"))
+        #expect(try read(decisions).contains("Ship alpha"))
+        #expect(try read(person).contains("Grace Hopper"))
+        let result = try await publisher.publish("alpha", settings: settings, manual: true)
+        let file = try #require(result)
+        let original = try read(file)
+        #expect(original.contains("Keep alpha") && !original.contains("Original opening line"))
+        #expect(original.contains("[[WhisperBar/People/"))
+        try ("My annotation\n" + original).write(to: file, atomically: true, encoding: .utf8)
+        let ref = TranscriptNoteReference(documentID: "alpha", baseName: "alpha", originalFilename: "alpha.m4a", paths: paths)
+        try repo.update(ref) { $0.notes = "Revised"; $0.generatedNotes = "## Summary\n\nUpdate" }
+        _ = try await publisher.publish("alpha", settings: settings, manual: false)
+        let revised = try read(file)
+        #expect(revised.hasPrefix("My annotation") && revised.contains("Revised") && !revised.contains("Keep alpha"))
+        #expect(try !read(decisions).contains("Ship alpha"))
+        #expect(try read(decisions).contains("Ship beta"))
+        _ = try await publisher.publish("alpha", settings: settings, manual: true)
+        #expect(try read(file) == revised)
+        try revised.replacingOccurrences(of: "Revised", with: "Hand edit").write(to: file, atomically: true, encoding: .utf8)
+        do {
+            _ = try await publisher.publish("alpha", settings: settings, manual: true)
+            Issue.record("Overwrote a managed section after a hand edit")
+        } catch VaultError.edited {}
+        #expect(try read(file).contains("Hand edit"))
+    }
+
+    @Test
+    func vaultRoutingRequiresOptInAndBlocksLocalDraftAndReclassifiedRecordings() async throws {
+        let (root, paths) = try Self.temporaryPaths()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let publisher = ObsidianPublisher(paths: paths)
+        let fm = FileManager.default
+        let work = root.appendingPathComponent("work").resolvingSymlinksInPath()
+        let personal = root.appendingPathComponent("personal").resolvingSymlinksInPath()
+        for vault in [work, personal] {
+            try fm.createDirectory(at: vault.appendingPathComponent(".obsidian"), withIntermediateDirectories: true)
+        }
+        var config = VaultSettings(work: .init(url: work), personal: .init(url: work.appendingPathComponent("private")))
+        #expect(throws: VaultError.self) { try config.validate() }
+        config.personal = .init(url: personal, automatic: true)
+        let repo = TranscriptNoteRepository(paths: paths)
+        let ref = TranscriptNoteReference(documentID: "test", baseName: "test", originalFilename: "test.m4a", paths: paths)
+        _ = try Self.writeTranscriptFixture(paths: paths, baseName: "test", phase: .draft)
+        try repo.update(ref) {
+            $0.notes = "Private entry"
+            $0.recordingClassification = .init(title: "Entry", privacy: .private, kind: .diary)
+        }
+        #expect(try await publisher.publish("test", settings: config, manual: false) == nil)
+        _ = try Self.writeTranscriptFixture(paths: paths, baseName: "test")
+        try repo.update(ref) { $0.recordingPreset = .diary }
+        #expect(try await publisher.publish("test", settings: config, manual: false) == nil)
+        try repo.update(ref) { $0.recordingPreset = nil; $0.recordingClassification = nil }
+        #expect(try await publisher.publish("test", settings: config, manual: false) == nil)
+        #expect(!fm.fileExists(atPath: personal.appendingPathComponent("WhisperBar").path))
+        try repo.update(ref) { $0.recordingClassification = .init(title: "Entry", privacy: .private, kind: .diary) }
+        #expect(try await publisher.publish("test", settings: config, manual: false) != nil)
+        let daily = try #require(fm.contentsOfDirectory(at: personal.appendingPathComponent("WhisperBar/Daily"),
+                                                       includingPropertiesForKeys: nil).first)
+        #expect(try String(contentsOf: daily, encoding: .utf8).contains("Private entry"))
+        try repo.update(ref) { $0.recordingClassification = .init(title: "Entry", privacy: .work, kind: .meeting) }
+        #expect(try await publisher.publish("test", settings: config, manual: false) == nil)
+        do {
+            _ = try await publisher.publish("test", settings: config, manual: true)
+            Issue.record("Copied an existing publication across vaults")
+        } catch VaultError.scopeChanged {}
+        #expect(!fm.fileExists(atPath: work.appendingPathComponent("WhisperBar").path))
+    }
+
+    @Test
+    func workflowTemplatesLocalizeSectionsAndRespectPrivacyAndOverrides() throws {
+        let (root, paths) = try Self.temporaryPaths()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let ref = TranscriptNoteReference(documentID: "notes", baseName: "notes", originalFilename: "file.m4a", paths: paths)
+        var note = TranscriptNoteDocument(reference: ref)
+        note.recordingClassification = .init(title: "Example", privacy: .private, kind: .diary)
+        var config = NoteWorkflows()
+        #expect(!config.allowsAutomatic(note))
+        #expect(config.resolve(note).id == "diary")
+        let template = NoteWorkflow(name: "Plan", instructions: "Prioritize milestones",
+                                    template: "# {{title}}\n\n{{actions}}\n\n{{summary}}")
+        config.workflows.append(template)
+        config.defaults["diary"] = template.id
+        try config.save(paths: paths)
+        let loaded = try NoteWorkflows.load(paths: paths)
+        #expect(loaded.resolve(note) == template && loaded.allowsAutomatic(note))
+        note.recordingPreset = .diary
+        note.recordingPreset?.workflowID = "standup"
+        #expect(loaded.resolve(note).id == "standup" && !loaded.allowsAutomatic(note))
+        #expect(loaded.resolve(note, override: "brainstorm").id == "brainstorm")
+        let source = GeneratedMeetingNotes(summary: "Sammanfattat", discussionPoints: [],
+            decisions: [.init(decision: "Hidden", rationale: "")],
+            actionItems: [.init(action: "Skicka", owner: "Ada", deadline: "Fredag", timestamp: "0:02")],
+            openQuestions: [], risksAndBlockers: [])
+        let output = template.render(source, title: "Test", language: .swedish, timestamps: ["0:02"])
+        #expect(output.hasPrefix("# Test\n\n## Åtgärder"))
+        #expect(output.contains("Skicka 〔0:02〕") && output.hasSuffix("Sammanfattat"))
+        #expect(!output.contains("Hidden"))
+        config.workflows[0].template = "{{invalid}}"
+        #expect(throws: NoteWorkflows.Failure.self) { try config.save(paths: paths) }
+        #expect(try NoteWorkflows.load(paths: paths) == loaded)
+    }
+
+    @Test
+    func installedModelFindsSwedishPassagesForEnglishQuestionsWithoutKeywordOverlap() async throws {
+        let (root, paths) = try Self.temporaryPaths()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let search = RecordingSearch(paths: paths)
+        guard await search.modelAvailable() else { return }
+        let examples = [
+            "Vi beslutade att höja lönerna nästa kvartal.",
+            "Kunden vill senarelägga leveransen av den nya appen.",
+            "Jag köpte nya skor och spelade tennis i helgen.",
+            "Vi behöver anställa fler utvecklare före sommaren."
+        ]
+        let items = try examples.enumerated().map { index, text in
+            var item = try Self.writeTranscriptFixture(paths: paths, baseName: "sv-\(index)")
+            item.searchText = text
+            item.recordingClassification = .init(title: "Example", privacy: .work, kind: .meeting)
+            return item
+        }
+        for (question, index) in [("What did we decide about pay raises?", 0), ("Who are we going to recruit?", 3),
+                                  ("När ska vi släppa appen?", 1)] {
+            let results = try await search.semanticSearch(question, scope: .work, transcripts: items) { _, _ in }
+            #expect(results.first?.text == examples[index])
+        }
+    }
+
+    @Test
+    func semanticSearchRanksWithoutKeywordOverlapAndReusesOnlyCurrentVectors() async throws {
+        let (root, paths) = try Self.temporaryPaths()
+        defer { try? FileManager.default.removeItem(at: root) }
+        var work = try Self.writeTranscriptFixture(paths: paths, baseName: "work")
+        work.searchText = "Vi diskuterade löner"
+        work.recordingClassification = .init(title: "Work", privacy: .work, kind: .meeting)
+        var personal = try Self.writeTranscriptFixture(paths: paths, baseName: "personal")
+        personal.searchText = "Pay review"
+        personal.recordingClassification = .init(title: "Personal", privacy: .private, kind: .diary)
+        let search = RecordingSearch(paths: paths)
+        let hits = try await search.hybridSearch("salary", scope: .work, transcripts: [work, personal],
+                                                 version: "fixture", embed: { @Sendable text in
+            if text == "Pay review" { throw SemanticIndexError.empty }
+            return text == "salary" || text.contains("löner") ? [1, 0] : [0, 1]
+        })
+        #expect(hits.map(\.transcript.id) == ["work"])
+        let next = RecordingSearch(paths: paths)
+        let cached = try await next.hybridSearch("salary", scope: .work, transcripts: [work], version: "fixture",
+                                                 embed: { @Sendable text in
+            guard text == "salary" else { throw SemanticIndexError.empty }
+            return [1, 0]
+        })
+        #expect(cached.count == 1)
+        work.searchText = "Äpplen"
+        let edited = try await next.hybridSearch("salary", scope: .work, transcripts: [work], version: "fixture",
+                                                 embed: { @Sendable text in text == "salary" ? [1, 0] : [0, 1] })
+        #expect(edited.isEmpty)
+        #expect(SemanticIndex.normalize([0, 0]).isEmpty)
+    }
+
+    @Test
     func legacyActionsStayDoneAcrossRefreshAndLinkOnlyToUnchangedSources() async throws {
         let (root, paths) = try Self.temporaryPaths()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -43,6 +229,14 @@ struct TranscriptLibraryTests {
         let event = UpcomingCalendarEvent(id: context.eventIdentifier, title: context.title,
             startDate: context.endDate, endDate: .distantFuture, meetingURL: context.meetingURL, calendarColorHex: nil)
         #expect(MeetingRecord.prep(for: event, in: [record]).map(\.id) == [record.id])
+        let briefings = BriefingArchive(paths: paths)
+        let declined = UpcomingCalendarEvent(id: event.id, title: event.title, startDate: event.startDate,
+            endDate: event.endDate, meetingURL: event.meetingURL, calendarColorHex: nil, attendanceStatus: .declined)
+        let prepared = try await briefings.prepare(events: [event, declined])
+        #expect(prepared.count == 1)
+        let brief = try #require(prepared.first)
+        #expect(brief.summary == "Vi lanserar." && brief.decisions == ["Lansera"])
+        #expect(brief.openCount == 1 && brief.questions.contains("Följ upp — Grace Hopper: Publicera (Fredag)"))
         var otherAccount = event
         otherAccount.accountName = "another@example.com"
         #expect(MeetingRecord.prep(for: otherAccount, in: [record]).isEmpty)
@@ -54,6 +248,8 @@ struct TranscriptLibraryTests {
         let prep = MeetingRecord.prep(for: event, in: [record, MeetingRecord(next)])
         #expect(prep.first?.date == context.startDate.addingTimeInterval(60))
         try action.setDone(true, repository: repo)
+        let refreshedBriefings = try await briefings.prepare(events: [event, otherAccount])
+        #expect(refreshedBriefings.count == 1 && refreshedBriefings.first?.openCount == 0)
         let store = TranscriptDetailStore(transcript: first, paths: paths)
         try store.updateSegment(id: 1, text: "Revised")
         let edited = try #require(await archive.load(recent: [item], force: true)?.first)
