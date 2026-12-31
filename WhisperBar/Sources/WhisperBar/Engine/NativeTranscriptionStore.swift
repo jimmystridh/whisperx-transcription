@@ -267,6 +267,7 @@ final class NativeTranscriptionStore: ObservableObject {
         recoveries = CaptureRecovery.scan(paths: paths)
         do {
             try self.fileWatcher.startWatching()
+            self.pipeline.resumeQueue()
             self.isReady = true
             if !shortcut.setEnabled(preferences.shortcutPreset != nil) {
                 pipeline.warning = "Could not register ⌃⌥⌘R. Check other apps’ shortcuts."
@@ -333,7 +334,7 @@ final class NativeTranscriptionStore: ObservableObject {
         self.fileWatcher.stopWatching()
         self.browserMeetingBridge.stop()
         await self.meetingCapture.stopMonitoring(deliverRecording: false)
-        self.pipeline.cancelAll()
+        self.pipeline.suspendQueue()
         self.isReady = false
         await self.pipeline.releaseModelsAfterCurrentJobStops()
         self.isStopping = false

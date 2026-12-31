@@ -7,6 +7,68 @@ import Testing
 @MainActor
 struct TranscriptReprocessingTests {
     @Test
+    func interruptedQueueRestoresSettingsAndKeepsCancellationsUntilRetry() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = AppPaths(projectRoot: root, appSupport: root.appendingPathComponent("support"),
+                             stateDirectory: root.appendingPathComponent("state"))
+        try paths.createRuntimeDirectories()
+        try FileManager.default.createDirectory(at: paths.whisperModels.appendingPathComponent(WhisperModel.small.rawValue),
+                                                withIntermediateDirectories: true)
+        var settings = PipelineSettings()
+        settings.modelName = WhisperModel.small.rawValue
+        settings.enableDiarization = false
+        settings.enableFastDraft = false
+        settings.language = .swedish
+        let audio = paths.incoming.appendingPathComponent("interrupted.m4a")
+        try Data("audio".utf8).write(to: audio)
+        var job = ProcessingJob(sourceURL: audio, settings: settings, historyID: "stable")
+        job.state = .running
+        job.attempts = 1
+        let journal = ProcessingJournal(paths: paths)
+        try journal.save([job])
+        let restored = try #require(journal.restore().first)
+        #expect(restored.state == .waiting && restored.settings.language == .swedish)
+        let initial = TranscriptionPipeline(modelManager: ModelManager(paths: paths), paths: paths,
+                                            engine: ReprocessingTranscriptionEngine())
+        initial.suspendQueue()
+        initial.enqueue(audio)
+        initial.cancel(job.id)
+        #expect(try journal.restore().first?.state == .cancelled)
+        let engine = ReprocessingTranscriptionEngine()
+        let pipeline = TranscriptionPipeline(modelManager: ModelManager(paths: paths), paths: paths, engine: engine)
+        pipeline.resumeQueue()
+        pipeline.enqueue(audio)
+        #expect(pipeline.jobs.count == 1 && pipeline.queueCount == 0)
+        pipeline.retry(job.id)
+        try await Self.waitUntilReprocessingFinishes(pipeline)
+        #expect(await engine.lastRequest?.language == "sv")
+        let finished = try #require(journal.restore().first)
+        #expect(finished.state == .completed && finished.attempts == 2 && finished.historyID == "stable")
+        #expect(finished.baseName == "interrupted")
+    }
+
+    @Test
+    func recoveryQuarantinesReplacementsAndRejectsOutOfTreePaths() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = AppPaths(projectRoot: root, appSupport: root.appendingPathComponent("support"),
+                             stateDirectory: root.appendingPathComponent("state"))
+        try paths.createRuntimeDirectories()
+        let journal = ProcessingJournal(paths: paths)
+        let source = paths.incoming.appendingPathComponent("old.wav")
+        try Data("old".utf8).write(to: source)
+        let job = ProcessingJob(sourceURL: source, settings: .init())
+        try journal.save([job])
+        try Data("changed".utf8).write(to: source)
+        #expect(try journal.restore().first?.state == .failed)
+        try journal.save([ProcessingJob(sourceURL: root.appendingPathComponent("other.wav"), settings: .init())])
+        #expect(throws: CocoaError.self) { try journal.restore() }
+        try journal.save([job, job])
+        #expect(throws: CocoaError.self) { try journal.restore() }
+    }
+
+    @Test
     func captureWithoutLiveDraftRetainsReportAndDiscardsOnlyAfterSuccess() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

@@ -6,11 +6,12 @@ struct TranscriptSource: Hashable {
 }
 
 enum WorkspaceSection: String, CaseIterable {
-    case inbox, library, meetings, people, actions, diary, ask, settings
+    case inbox, processing, library, meetings, people, actions, diary, ask, settings
 
     var symbol: String {
         switch self {
         case .inbox: "tray"
+        case .processing: "waveform.path"
         case .library: "books.vertical"
         case .meetings: "calendar"
         case .people: "person.2"
@@ -58,6 +59,8 @@ struct WorkspaceView: View {
             VStack(spacing: 0) {
                 if let failure { Text(failure).foregroundStyle(.red).padding(8) }
                 switch selection.section {
+                case .processing:
+                    ProcessingDashboard(pipeline: store.pipeline, selection: selection)
                 case .library, .inbox, .diary:
                     TranscriptLibraryView(historyStore: historyStore, selection: selection, pipeline: store.pipeline)
                         .id(selection.section)

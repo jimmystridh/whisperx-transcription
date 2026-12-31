@@ -178,8 +178,11 @@ final class TranscriptionPipeline: ObservableObject {
     private let paths: AppPaths
     private let noteRepository: TranscriptNoteRepository
     private let modelReleaseScheduler: ModelReleaseScheduler
-    private var queuedJobs: [QueuedTranscriptionJob] = []
-    private var queuedPaths = Set<String>()
+    @Published private(set) var jobs: [ProcessingJob] = []
+    @Published private(set) var journalError: String?
+    private var journal: ProcessingJournal { ProcessingJournal(paths: paths) }
+    private var didRestore = false
+    private var suspended = false
     private var workerTask: Task<Void, Never>?
     private var currentJobTask: Task<Void, Error>?
 
@@ -206,18 +209,48 @@ final class TranscriptionPipeline: ObservableObject {
         try? paths.createRuntimeDirectories()
     }
 
+    func resumeQueue() {
+        suspended = false
+        guard restoreIfNeeded() else { return }
+        if journalError != nil { persistQueue() }
+        startWorkerIfNeeded()
+    }
+
+    private func restoreIfNeeded() -> Bool {
+        if didRestore { return true }
+        do {
+            jobs = try journal.restore()
+            didRestore = true
+            persistQueue()
+            return true
+        } catch {
+            journalError = "Queue recovery stopped to protect the saved jobs: \(error.localizedDescription)"
+            warning = journalError
+            return false
+        }
+    }
+
+    private func persistQueue() {
+        let keep = Set(jobs.filter { $0.state == .completed }.suffix(50).map(\.id))
+        jobs.removeAll { $0.state == .completed && !keep.contains($0.id) }
+        processingQueue = jobs.filter { $0.state == .waiting }.map(\.sourceURL)
+        do {
+            try journal.save(jobs)
+            journalError = nil
+        } catch {
+            journalError = "Queue could not be saved: \(error.localizedDescription)"
+            warning = journalError
+        }
+    }
+
     func enqueue(_ url: URL) {
-        _ = self.enqueue(
-            QueuedTranscriptionJob(
-                sourceURL: url,
-                settings: nil,
-                historyID: nil,
-                baseName: nil,
-                originalFilename: nil,
-                allowsDraft: true,
-                preservesSource: false
-            )
-        )
+        let job = ProcessingJob(sourceURL: url, settings: settings)
+        guard restoreIfNeeded() else { return }
+        if jobs.contains(where: { $0.retryable && $0.sourceURL == job.sourceURL && $0.identity == job.identity }) {
+            onFileFinished?(url, false)
+            return
+        }
+        _ = enqueue(job)
     }
 
     func reprocess(
@@ -239,13 +272,12 @@ final class TranscriptionPipeline: ObservableObject {
         reprocessingSettings.enableFastDraft = false
 
         guard self.enqueue(
-            QueuedTranscriptionJob(
+            ProcessingJob(
                 sourceURL: sourceURL,
                 settings: reprocessingSettings,
                 historyID: transcript.id,
                 baseName: baseName,
                 originalFilename: transcript.originalFilename,
-                allowsDraft: false,
                 preservesSource: true
             )
         ) else {
@@ -254,21 +286,50 @@ final class TranscriptionPipeline: ObservableObject {
     }
 
     @discardableResult
-    private func enqueue(_ job: QueuedTranscriptionJob) -> Bool {
-        let normalizedURL = job.sourceURL.standardizedFileURL
-        let path = normalizedURL.path
-        guard path != self.currentFile?.standardizedFileURL.path,
-              !self.queuedPaths.contains(path)
-        else {
-            return false
-        }
-
+    private func enqueue(_ job: ProcessingJob) -> Bool {
+        guard job.isValid(in: paths), restoreIfNeeded(),
+              !jobs.contains(where: { $0.state.active && $0.sourceURL == job.sourceURL }) else { return false }
         self.modelReleaseScheduler.cancel()
-        self.queuedPaths.insert(path)
-        self.processingQueue.append(normalizedURL)
-        self.queuedJobs.append(job.withSourceURL(normalizedURL))
+        jobs.append(job)
+        persistQueue()
         self.startWorkerIfNeeded()
         return true
+    }
+
+    private func transition(_ id: UUID, to state: ProcessingJob.State, detail: String = "") {
+        guard let index = jobs.firstIndex(where: { $0.id == id }) else { return }
+        jobs[index].state = state
+        jobs[index].detail = detail
+        jobs[index].updated = .now
+        if state == .running { jobs[index].attempts += 1 }
+        persistQueue()
+    }
+
+    func cancel(_ id: UUID) {
+        guard let job = jobs.first(where: { $0.id == id }) else { return }
+        if job.state == .running { cancelCurrent() }
+        if job.state == .waiting {
+            transition(id, to: .cancelled, detail: "Cancelled before processing")
+            if !job.preservesSource { onFileFinished?(job.sourceURL, false) }
+        }
+    }
+
+    func retry(_ id: UUID) {
+        guard let index = jobs.firstIndex(where: { $0.id == id }), jobs[index].retryable else { return }
+        let job = jobs[index]
+        guard job.unchanged, job.isValid(in: paths) else {
+            transition(id, to: .failed, detail: "Original audio is missing or changed. Import it again.")
+            return
+        }
+        guard !jobs.contains(where: { $0.state.active && $0.sourceURL == job.sourceURL }) else { return }
+        jobs.append(jobs.remove(at: index))
+        transition(id, to: .waiting)
+        startWorkerIfNeeded()
+    }
+
+    func suspendQueue() {
+        suspended = true
+        currentJobTask?.cancel()
     }
 
     func enqueue(_ urls: [URL]) {
@@ -284,9 +345,7 @@ final class TranscriptionPipeline: ObservableObject {
     }
 
     func cancelAll() {
-        self.processingQueue.removeAll()
-        self.queuedJobs.removeAll()
-        self.queuedPaths.removeAll()
+        for job in jobs where job.state == .waiting { cancel(job.id) }
         self.currentJobTask?.cancel()
     }
 
@@ -296,28 +355,31 @@ final class TranscriptionPipeline: ObservableObject {
     }
 
     private func startWorkerIfNeeded() {
-        guard self.workerTask == nil else { return }
+        guard self.workerTask == nil, !suspended, !processingQueue.isEmpty else { return }
+        modelReleaseScheduler.cancel()
         self.workerTask = Task { @MainActor [weak self] in
             await self?.runQueue()
         }
     }
 
     private func runQueue() async {
-        while !self.queuedJobs.isEmpty {
-            let queuedJob = self.queuedJobs.removeFirst()
+        while !suspended, let queuedJob = jobs.first(where: { $0.state == .waiting }) {
+            transition(queuedJob.id, to: .running)
             let url = queuedJob.sourceURL
-            if !self.processingQueue.isEmpty {
-                self.processingQueue.removeFirst()
-            }
-            self.queuedPaths.remove(url.standardizedFileURL.path)
             self.isProcessing = true
             self.currentFile = url
             self.error = nil
             self.warning = nil
-            var jobSettings = queuedJob.settings ?? self.settings
+            var jobSettings = queuedJob.settings
             let intake: RecordingIntake?
             let capture: CaptureLink?
             do {
+                guard queuedJob.unchanged else { throw CocoaError(.fileReadNoSuchFile) }
+                if let name = queuedJob.baseName,
+                   let existing = noteRepository.loadIfExists(baseName: name),
+                   existing.documentID != queuedJob.historyID {
+                    throw CocoaError(.fileWriteFileExists)
+                }
                 intake = queuedJob.preservesSource ? nil : try RecordingIntake.read(for: url)
                 capture = queuedJob.preservesSource || intake != nil ? nil : try CaptureLink.read(for: url, repository: noteRepository)
                 if let intake {
@@ -331,26 +393,31 @@ final class TranscriptionPipeline: ObservableObject {
                     jobSettings.language = intake.preset.language
                 }
             } catch {
-                self.handleFailure(error, sourceURL: url, historyID: UUID().uuidString)
+                transition(queuedJob.id, to: .failed, detail: error.localizedDescription)
+                self.handleFailure(error, sourceURL: url, historyID: queuedJob.historyID ?? queuedJob.id.uuidString)
                 self.onFileFinished?(url, false)
                 self.currentFile = nil
                 self.clearProgressFile()
                 continue
             }
-            let liveDraft = queuedJob.historyID == nil
+            let liveDraft = !queuedJob.preservesSource
                 ? self.existingLiveDraft(for: url)
                 : nil
-            let historyID = queuedJob.historyID ?? intake?.documentID ?? capture?.documentID ?? liveDraft?.historyID ?? UUID().uuidString
+            let historyID = queuedJob.historyID ?? intake?.documentID ?? capture?.documentID ?? liveDraft?.historyID ?? queuedJob.id.uuidString
+            if let index = jobs.firstIndex(where: { $0.id == queuedJob.id }) {
+                jobs[index].historyID = historyID
+                persistQueue()
+            }
 
-            let job = Task { @MainActor in
+            let job = Task { @MainActor [jobSettings] in
                 try await self.process(
-                    url,
+                    queuedJob,
                     settings: jobSettings,
                     historyID: historyID,
                     liveDraft: liveDraft?.historyID == historyID ? liveDraft : nil,
                     baseNameOverride: queuedJob.baseName ?? intake?.baseName ?? capture?.baseName,
                     originalFilenameOverride: queuedJob.originalFilename,
-                    allowsDraft: queuedJob.allowsDraft,
+                    allowsDraft: !queuedJob.preservesSource,
                     preservesSource: queuedJob.preservesSource
                 )
             }
@@ -358,16 +425,21 @@ final class TranscriptionPipeline: ObservableObject {
 
             do {
                 try await job.value
+                transition(queuedJob.id, to: .completed, detail: warning ?? "Final transcript ready")
                 if !queuedJob.preservesSource {
                     if intake != nil { try? FileManager.default.removeItem(at: RecordingIntake.marker(for: url)) }
                     if capture != nil { try? FileManager.default.removeItem(at: url.appendingPathExtension("capture")) }
                     self.onFileFinished?(url, true)
                 }
             } catch is CancellationError {
-                self.recordProcessingIssueIfOutputExists(
-                    historyID: historyID,
-                    message: "Final transcription was cancelled."
-                )
+                transition(queuedJob.id, to: suspended ? .waiting : .cancelled,
+                           detail: suspended ? "Engine stopped" : "Cancelled")
+                if !suspended {
+                    self.recordProcessingIssueIfOutputExists(
+                        historyID: historyID,
+                        message: "Final transcription was cancelled."
+                    )
+                }
                 self.updateProgress(
                     stage: "cancelled",
                     percent: 0,
@@ -378,6 +450,7 @@ final class TranscriptionPipeline: ObservableObject {
                     self.onFileFinished?(url, false)
                 }
             } catch {
+                transition(queuedJob.id, to: .failed, detail: error.localizedDescription)
                 self.handleFailure(error, sourceURL: url, historyID: historyID)
                 if !queuedJob.preservesSource {
                     self.onFileFinished?(url, false)
@@ -396,7 +469,7 @@ final class TranscriptionPipeline: ObservableObject {
     }
 
     private func process(
-        _ url: URL,
+        _ job: ProcessingJob,
         settings: PipelineSettings,
         historyID: String,
         liveDraft: LiveDraftHandoff?,
@@ -405,6 +478,7 @@ final class TranscriptionPipeline: ObservableObject {
         allowsDraft: Bool,
         preservesSource: Bool
     ) async throws {
+        let url = job.sourceURL
         let filename = url.lastPathComponent
         let historySourceURL = url.deletingLastPathComponent().appendingPathComponent(
             originalFilenameOverride ?? filename
@@ -430,6 +504,10 @@ final class TranscriptionPipeline: ObservableObject {
             outputDirectory: self.paths.transcripts,
             formats: outputFormats
         )
+        if let index = jobs.firstIndex(where: { $0.id == job.id }) {
+            jobs[index].baseName = baseName
+            persistQueue()
+        }
         var draftWasPublished = liveDraft != nil
         var inferredLanguage: InferredTranscriptionLanguage?
         if let liveLanguage = liveDraft?.language?
@@ -474,6 +552,8 @@ final class TranscriptionPipeline: ObservableObject {
                     detail: "Publishing fast draft",
                     filename: filename
                 )
+                try Task.checkCancellation()
+                guard job.unchanged else { throw CocoaError(.fileReadUnknown) }
                 let draftPath = try self.saveTranscription(
                     result: draftResult,
                     baseName: baseName,
@@ -594,6 +674,7 @@ final class TranscriptionPipeline: ObservableObject {
         }
         try Task.checkCancellation()
 
+        guard job.unchanged else { throw CocoaError(.fileReadUnknown) }
         let vocabulary = Vocabulary(personalization.rules)
         result = AppTranscriptionResult(
             segments: result.segments.map(vocabulary.apply),
@@ -638,6 +719,7 @@ final class TranscriptionPipeline: ObservableObject {
         } else {
             let note = try? noteRepository.load(reference: reference)
             let discard = note?.documentID == historyID && note?.captureReport?.retention == .transcript
+            guard job.unchanged else { throw CocoaError(.fileReadUnknown) }
             let archivedURL = try self.handlePostTranscription(sourceURL: url, discard: discard)
             do {
                 try self.noteRepository.saveArchivedRecording(reference: reference, url: archivedURL)
@@ -1095,28 +1177,6 @@ final class TranscriptionPipeline: ObservableObject {
     }
 
     private static let settingsKey = "nativePipelineSettings.v1"
-}
-
-private struct QueuedTranscriptionJob {
-    let sourceURL: URL
-    let settings: PipelineSettings?
-    let historyID: String?
-    let baseName: String?
-    let originalFilename: String?
-    let allowsDraft: Bool
-    let preservesSource: Bool
-
-    func withSourceURL(_ sourceURL: URL) -> QueuedTranscriptionJob {
-        QueuedTranscriptionJob(
-            sourceURL: sourceURL,
-            settings: self.settings,
-            historyID: self.historyID,
-            baseName: self.baseName,
-            originalFilename: self.originalFilename,
-            allowsDraft: self.allowsDraft,
-            preservesSource: self.preservesSource
-        )
-    }
 }
 
 private struct InferredTranscriptionLanguage {
