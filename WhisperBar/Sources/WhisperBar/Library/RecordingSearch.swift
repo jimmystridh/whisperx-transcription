@@ -45,6 +45,56 @@ actor RecordingSearch {
         let chunks: [Chunk]
     }
     private var cache: [String: Entry] = [:]
+    private let paths: AppPaths
+
+    init(paths: AppPaths = .live) { self.paths = paths }
+
+    func modelAvailable() -> Bool { (try? MultilingualEncoder().available) == true }
+
+    func downloadModel() async throws { try await MultilingualEncoder().download() }
+
+    func semanticSearch(_ question: String, scope: RecordingPrivacy, transcripts: [Transcript],
+                        progress: @Sendable (Int, Int) -> Void) throws -> [RecordingPassage] {
+        let encoder = try MultilingualEncoder()
+        return try hybridSearch(question, scope: scope, transcripts: transcripts, version: encoder.version,
+                                embed: encoder.embed, progress: progress)
+    }
+
+    func hybridSearch(_ question: String, scope: RecordingPrivacy, transcripts: [Transcript], version: String,
+                      embed: (String) throws -> [Float],
+                      progress: @Sendable (Int, Int) -> Void = { _, _ in }) throws -> [RecordingPassage] {
+        guard scope != .uncertain, !question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return [] }
+        let query = try embed(question)
+        guard !query.isEmpty else { throw SemanticIndexError.empty }
+        let lexical = try search(question, scope: scope, transcripts: transcripts)
+        let ranks = Dictionary(uniqueKeysWithValues: lexical.enumerated().map { ($1.id, $0) })
+        let index = SemanticIndex(paths: paths, version: version)
+        let eligible = transcripts.filter { $0.privacy == scope && $0.success && !$0.isDraft }
+        try index.prune(scope: scope, ids: Set(eligible.map(\.id)))
+        var best: [(RecordingPassage, Double)] = []
+        for (i, transcript) in eligible.enumerated() {
+            try Task.checkCancellation()
+            progress(i, eligible.count)
+            let parts = chunks(for: transcript)
+            guard let fingerprint = cache[transcript.id]?.fingerprint else { continue }
+            let vectors = try index.vectors(scope: scope, id: transcript.id, fingerprint: fingerprint,
+                                            passages: parts.map(\.text), embed: embed)
+            for (part, vector) in zip(parts, vectors) {
+                let hit = RecordingPassage(transcript: transcript, start: part.start, text: part.text)
+                let score = SemanticIndex.similarity(query, vector)
+                let rank = ranks[hit.id]
+                guard score > 0.20 || rank != nil else { continue }
+                let weighted = score + (rank.map { 0.28 / (1 + Double($0) * 0.2) } ?? 0)
+                if best.count == 10 && weighted <= best[9].1 { continue }
+                if best.contains(where: { $0.0.id == hit.id }) { continue }
+                best.append((hit, weighted))
+                best.sort { $0.1 > $1.1 }
+                if best.count > 10 { best.removeLast() }
+            }
+        }
+        progress(eligible.count, eligible.count)
+        return best.map(\.0)
+    }
     private static let stop: Set<String> = [
         "the", "it", "an", "did", "do", "to", "for", "and", "we", "who", "in", "on", "is", "was", "about", "what",
         "how", "when", "of", "are", "our", "at", "vad", "var", "vem", "när", "för", "vi", "är", "hur", "och", "att",

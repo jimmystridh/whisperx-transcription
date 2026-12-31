@@ -12,6 +12,10 @@ struct AskRecordingsView: View {
     @State private var failed: String?
     @State private var searched = false
     @State private var confirming = false
+    @State private var semantic = false
+    @State private var available = false
+    @State private var status = ""
+    @State private var request = UUID()
 
     private var sendable: [RecordingPassage] { hits.filter(\.canSend) }
 
@@ -30,6 +34,14 @@ struct AskRecordingsView: View {
                     .onSubmit { find() }
                 Button("Search locally", action: find).disabled(task != nil || question.isEmpty)
                 if task != nil { ProgressView().controlSize(.small); Button("Cancel", action: reset) }
+            }
+            HStack {
+                Toggle("Include semantic matches · Swedish + English", isOn: $semantic)
+                    .disabled(!available || task != nil)
+                if !available {
+                    Button("Download Apple language model…") { download() }.disabled(task != nil)
+                }
+                if !status.isEmpty { Text(status).foregroundStyle(.secondary) }
             }
             Text("Searches final transcripts in one scope. Unclassified recordings are excluded. Local-only results stay on this Mac.")
                 .foregroundStyle(.secondary)
@@ -62,6 +74,11 @@ struct AskRecordingsView: View {
                 }
             }
         }.padding(24)
+        .task {
+            available = await search.modelAvailable()
+            semantic = available
+        }
+        .onChange(of: semantic) { reset() }
         .onChange(of: scope) { question = ""; reset() }
         .onChange(of: question) { reset() }
         .onDisappear { reset() }
@@ -75,6 +92,8 @@ struct AskRecordingsView: View {
     private func open(_ hit: RecordingPassage) { selection.focus(transcriptID: hit.transcript.id, at: hit.start) }
 
     private func reset() {
+        request = UUID()
+        status = ""
         task?.cancel()
         task = nil
         answer = nil
@@ -83,12 +102,36 @@ struct AskRecordingsView: View {
         hits = []
     }
 
+    private func download() {
+        reset()
+        status = "Downloading model…"
+        task = Task {
+            defer { if !Task.isCancelled { task = nil; status = "" } }
+            do {
+                try await search.downloadModel()
+                try Task.checkCancellation()
+                available = true
+                semantic = true
+            } catch { if !Task.isCancelled { failed = error.localizedDescription } }
+        }
+    }
+
     private func find() {
         reset()
+        let id = request
         task = Task {
-            defer { if !Task.isCancelled { task = nil } }
+            defer { if !Task.isCancelled { task = nil; status = "" } }
             do {
-                let results = try await search.search(question, scope: scope, transcripts: transcripts)
+                let results: [RecordingPassage]
+                if semantic {
+                    results = try await search.semanticSearch(question, scope: scope, transcripts: transcripts) { done, total in
+                        Task { @MainActor in
+                            if request == id, task != nil { status = "Searching \(done) of \(total) recordings…" }
+                        }
+                    }
+                } else {
+                    results = try await search.search(question, scope: scope, transcripts: transcripts)
+                }
                 guard !Task.isCancelled else { return }
                 hits = results
                 searched = true
