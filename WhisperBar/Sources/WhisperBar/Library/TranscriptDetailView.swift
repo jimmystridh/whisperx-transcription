@@ -459,6 +459,8 @@ struct TranscriptDetailView: View {
             .disabled(store.localOnly || self.store.generatedMeetingNotes.isEmpty)
             .help("Create and optionally share a Google Docs version of the generated notes")
 
+            ObsidianPublishButton(store: store)
+
             Button {
                 self.store.saveNoteNow()
                 self.onReprocess(self.store.transcript)

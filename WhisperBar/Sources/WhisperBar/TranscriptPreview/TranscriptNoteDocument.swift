@@ -326,6 +326,9 @@ struct TranscriptNoteRepository: Sendable {
             atomically: true,
             encoding: .utf8
         )
+        if paths.projectRoot == AppPaths.live.projectRoot, paths.appSupport == AppPaths.live.appSupport {
+            Task { @MainActor in ObsidianSync.shared.changed(reference.baseName) }
+        }
     }
 
     private func markdown(

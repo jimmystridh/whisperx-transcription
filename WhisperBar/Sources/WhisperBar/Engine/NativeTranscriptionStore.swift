@@ -85,6 +85,9 @@ final class NativeTranscriptionStore: ObservableObject {
             self?.historyRevision += 1
         }
         self.pipeline.onFinalTranscript = { [weak self] transcript in
+            if self?.paths.projectRoot == AppPaths.live.projectRoot, let reference = Self.noteReference(for: transcript) {
+                ObsidianSync.shared.changed(reference.baseName)
+            }
             guard let self, self.pipeline.settings.enableAutomaticMeetingNotes else { return }
             if self.pipeline.settings.enableAutomaticRecordingClassification {
                 guard let reference = Self.noteReference(for: transcript),

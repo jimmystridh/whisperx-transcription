@@ -232,6 +232,7 @@ struct WorkspaceSettings: View {
                     }
                 }
             }
+            ObsidianSettings()
             PersonalizationSettings()
             Section("Tools") {
                 EngineStatusSection(store: store)
