@@ -17,6 +17,8 @@ final class SettingsStore: ObservableObject {
     @AppStorage("debugMenuEnabled") var debugMenuEnabled: Bool = false
 
     @AppStorage("meetingNagEnabled") var meetingNagEnabled: Bool = true
+    @AppStorage("briefings.enabled") var briefingsEnabled = true
+    @AppStorage("briefings.minutes") var briefingMinutes = 30
 
     @AppStorage("meetingNagLeadMinutes") var meetingNagLeadMinutes: Int = 1
 

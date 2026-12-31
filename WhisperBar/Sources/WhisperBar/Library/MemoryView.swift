@@ -1,6 +1,8 @@
 import SwiftUI
 
 struct MemoryView: View {
+    @ObservedObject private var briefings = MeetingBriefings.shared
+    @AppStorage("briefings.enabled") private var briefingsEnabled = true
     let records: [MeetingRecord]
     @ObservedObject var selection: TranscriptLibrarySelection
     @Binding var privacy: RecordingPrivacy
@@ -79,6 +81,7 @@ struct MemoryView: View {
     @ViewBuilder private var meetings: some View {
         if let event = selection.prep {
             let prior = MeetingRecord.prep(for: event, in: records)
+            let briefing = MeetingBriefing(event: event, records: prior)
             HStack {
                 Button("All series") { selection.prep = nil }
                 Text("Prepare for \(event.title)").font(.headline)
@@ -87,8 +90,20 @@ struct MemoryView: View {
             if prior.isEmpty {
                 ContentUnavailableView("No earlier recording matched", systemImage: "calendar",
                     description: Text("Look in All series for meetings with a different invitation or link."))
-            } else { history(prior) }
+            } else { history(prior, briefing: briefing) }
         } else {
+            if briefingsEnabled {
+                ForEach(briefings.upcoming.filter { $0.scope == privacy }) { briefing in
+                    HStack {
+                        Image(systemName: "calendar.badge.clock").foregroundStyle(Color.accentColor)
+                        Text(briefing.event.startDate, style: .time).monospacedDigit()
+                        Text(briefing.event.title).font(.headline)
+                        Spacer()
+                        Text("\(briefing.openCount) open").foregroundStyle(.secondary)
+                        Button("Read briefing") { selection.prep = briefing.event }
+                    }.padding(.horizontal).padding(.vertical, 8)
+                }
+            }
             let groups = Dictionary(grouping: scoped.filter {
                 $0.transcript.note?.calendarContext != nil || $0.transcript.recordingClassification?.kind == .meeting ||
                 $0.transcript.hasGeneratedMeetingNotes
@@ -126,11 +141,19 @@ struct MemoryView: View {
         }
     }
 
-    private func history(_ items: [MeetingRecord], person: String? = nil) -> some View {
+    private func history(_ items: [MeetingRecord], person: String? = nil, briefing: MeetingBriefing? = nil) -> some View {
         let open = items.flatMap(\.actions).filter { !$0.done }
         let topics = Dictionary(grouping: items.flatMap(\.memory.topics), by: { $0 })
             .sorted { $0.value.count > $1.value.count }.prefix(5).map(\.key)
         return List {
+            if let briefing {
+                Section("Suggested talking points · \(briefing.scope.displayName)") {
+                    ForEach(briefing.questions.indices, id: \.self) { i in
+                        Label(briefing.questions[i], systemImage: "bubble.left")
+                    }
+                    if briefing.questions.isEmpty { Text("No unresolved items found.").foregroundStyle(.secondary) }
+                }
+            }
             if let person {
                 Section(person) {
                     Text("Invitations and named speakers · \(items.count) recordings").foregroundStyle(.secondary)
@@ -147,7 +170,9 @@ struct MemoryView: View {
                     source(last.transcript)
                     if !last.memory.summary.isEmpty { Text(last.memory.summary) }
                     ForEach(last.memory.questions.indices, id: \.self) { i in
-                        Label(last.memory.questions[i], systemImage: "questionmark.bubble")
+                        if briefing?.questions.contains(last.memory.questions[i]) != true {
+                            Label(last.memory.questions[i], systemImage: "questionmark.bubble")
+                        }
                     }
                 }
             }

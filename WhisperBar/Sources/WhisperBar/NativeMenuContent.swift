@@ -4,6 +4,7 @@ import SwiftUI
 
 @MainActor
 struct NativeMenuContent: View {
+    @ObservedObject private var briefings = MeetingBriefings.shared
     @ObservedObject var store: NativeTranscriptionStore
     @ObservedObject var historyStore: HistoryStore
     @ObservedObject var settings: SettingsStore
@@ -113,6 +114,13 @@ struct NativeMenuContent: View {
 
             if store.pipeline.isProcessing {
                 Button("Cancel Current Transcription") { store.cancelCurrent() }.buttonStyle(.plain)
+            }
+            Button("Processing…") { TranscriptLibraryWindowManager.shared.openWorkspace(.processing) }
+                .buttonStyle(.plain)
+            if settings.briefingsEnabled, let next = briefings.upcoming.first {
+                Button("Meeting briefing ready · \(next.event.startDate.formatted(date: .omitted, time: .shortened))") {
+                    TranscriptLibraryWindowManager.shared.openWorkspace(.meetings, prep: next.event)
+                }.buttonStyle(.plain)
             }
             Button {
                 TranscriptLibraryWindowManager.shared.openWorkspace()

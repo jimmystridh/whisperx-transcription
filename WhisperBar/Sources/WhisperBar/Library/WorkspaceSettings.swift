@@ -34,6 +34,13 @@ struct WorkspaceSettings: View {
                     set: { self.store.setAutomaticMeetingRecordingEnabled($0) }
                 ))
                 Toggle("Full-Screen Meeting Alerts", isOn: self.$settings.meetingNagEnabled)
+                Toggle("Prepare meeting briefings locally", isOn: $settings.briefingsEnabled)
+                if settings.briefingsEnabled {
+                    Picker("Prepare before start", selection: $settings.briefingMinutes) {
+                        ForEach([5, 15, 30, 60, 120], id: \.self) { Text("\($0) minutes").tag($0) }
+                    }
+                    Text("Uses previous notes and open actions. Briefing content stays inside the workspace.").font(.caption)
+                }
 
                 if self.settings.meetingNagEnabled {
                     Menu("Alert Before Meeting") {

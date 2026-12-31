@@ -33,15 +33,18 @@ final class MeetingNagScheduler: ObservableObject {
     }
 
     func tick(now: Date = Date()) {
+        if now.timeIntervalSince(self.lastCalendarRefresh) >= Self.calendarRefreshInterval {
+            self.cachedEvents = settings.meetingNagEnabled || settings.briefingsEnabled
+                ? self.calendarService.upcomingEvents(from: now) : []
+            MeetingBriefings.shared.refresh(events: settings.briefingsEnabled ? cachedEvents : [],
+                                            now: now, leadMinutes: settings.briefingMinutes)
+            self.lastCalendarRefresh = now
+            self.state.prune(keeping: self.cachedEvents)
+        }
+
         guard self.settings.meetingNagEnabled else {
             self.closeWindow()
             return
-        }
-
-        if now.timeIntervalSince(self.lastCalendarRefresh) >= Self.calendarRefreshInterval {
-            self.cachedEvents = self.calendarService.upcomingEvents(from: now)
-            self.lastCalendarRefresh = now
-            self.state.prune(keeping: self.cachedEvents)
         }
 
         if let visibleEventKey = self.visibleEventKey {
